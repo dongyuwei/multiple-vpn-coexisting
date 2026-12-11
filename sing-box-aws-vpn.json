@@ -1,0 +1,88 @@
+{
+  "log": {
+    "level": "info",
+    "timestamp": true
+  },
+  "dns": {
+    "servers": [
+      {
+        "type": "https",
+        "tag": "remote",
+        "server": "dns.google",
+        "server_port": 443,
+        "detour": "brook-proxy"
+      },
+      {
+        "type": "local",
+        "tag": "local"
+      }
+    ],
+    "rules": [
+      {
+        "domain_suffix": [
+          "amazonaws.com"
+        ],
+        "server": "remote"
+      }
+    ],
+    "final": "local"
+  },
+  "inbounds": [
+    {
+      "type": "tun",
+      "tag": "tun-in",
+      "interface_name": "utun101",
+      "address": [
+        "172.19.0.1/30"
+      ],
+      "auto_route": false,
+      "strict_route": false
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "socks",
+      "tag": "brook-proxy",
+      "server": "127.0.0.1",
+      "server_port": 1080,
+      "version": "5"
+    },
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "block",
+      "tag": "block"
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "domain_suffix": [
+          "amazonaws.com"
+        ],
+        "outbound": "brook-proxy"
+      },
+      {
+        "ip_cidr": [
+          "198.51.100.10/32",
+          "198.51.100.11/32"
+        ],
+        "outbound": "brook-proxy"
+      },
+      {
+        "ip_is_private": true,
+        "outbound": "direct"
+      }
+    ],
+    "final": "direct",
+    "default_domain_resolver": {
+      "server": "local"
+    },
+    "auto_detect_interface": true
+  }
+}

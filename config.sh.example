@@ -1,0 +1,45 @@
+#!/bin/bash
+#
+# config.sh.example — 用户网络配置模板
+#
+# 复制为同目录的 config.sh 并填入真实值：
+#   cp config.sh.example config.sh
+# config.sh 已 gitignore，不会入库；vpn-coexisting-shared.sh 会自动 source 它。
+
+# ===== 需要 host 路由覆盖的保护路由（避免被 GP 等冲突网段截走） =====
+# 支持格式（角色 = 条目走哪个 VPN，接口每次实时探测，不写死 utun 编号）:
+#   "domain"               默认走 AWS VPN 接口（自动探测）
+#   "domain:aws"           显式走 AWS VPN 接口
+#   "domain:gp"            走 GlobalProtect 接口
+#   "domain:tencent"       走腾讯云 OpenVPN 接口
+#   "domain:netbird"       走 NetBird 接口（NetBird 已连接且覆盖条目时自动优先）
+#   "domain:utun8"         字面接口名（兼容旧写法，不推荐）
+#   "IP:aws"               直接用 IP
+PINNED_PROTECTED_ROUTES=(
+  "my-db.cluster-xxx.ap-southeast-1.rds.amazonaws.com:aws"
+  "10.0.0.10:tencent"
+  "intranet-db.example.corp:gp"
+)
+
+# ===== GP 推送的 DNS 服务器（用于解析内部域名 + 探测 GP 接口） =====
+GP_DNS_SERVERS=(192.0.2.53 192.0.2.54)
+
+# ===== 需要用 GP DNS 解析的内部域名 =====
+GP_INTERNAL_DOMAINS=(
+  "intranet.example.corp"
+  "portal-qa.example.corp"
+)
+
+# ===== GP 接口 IP 网段指纹（detect_gp_if 兜底探测用） =====
+# GP 分配给本机的 IP 前缀（ERE 正则，例：GP 分配的 IP 以 172.16. 开头）；
+# 留空则禁用指纹兜底，只靠 GP DNS 路由探测
+GP_IF_IP_PATTERN='^172\.16\.'
+
+# ===== AWS Client VPN endpoint（brook / tailscale 主脚本共用） =====
+# 动态解析用域名；也可用环境变量覆盖: VPN_BASE=xxx sudo -E bash ./multiple-vpn-coexisting-*.sh
+VPN_BASE="cvpn-endpoint-xxxxxxxxxxxx.prod.clientvpn.ap-southeast-1.amazonaws.com"
+
+# ===== 远程辅助节点的 ssh 目标（tailscale 主脚本用） =====
+# ~/.ssh/config 里的别名，或 user@100.x.x.x；也可用环境变量覆盖:
+#   SG_SSH=root@100.x.x.x sudo -E bash ./multiple-vpn-coexisting-tailscale.sh
+SG_SSH="root@100.x.x.x"
