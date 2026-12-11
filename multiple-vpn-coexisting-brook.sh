@@ -1,151 +1,156 @@
 #!/bin/bash
 #
-# multiple-vpn-coexisting-brook.sh — 一键启动 sing-box 精准代理 AWS Client VPN endpoint
+# multiple-vpn-coexisting-brook.sh — one-shot sing-box proxy for the AWS Client VPN endpoint
 #
-# 用法: sudo bash ./multiple-vpn-coexisting-brook.sh [--proxy-for-aws-vpn]
-#   启动后按 Ctrl+C 退出，会自动清理路由
+# Usage: sudo bash ./multiple-vpn-coexisting-brook.sh [--proxy-for-aws-vpn]
+#   After startup, press Ctrl+C to exit; routes are cleaned up automatically
 #
-# 参数:
-#   --proxy-for-aws-vpn    启用代理模式（家庭网络需要，公司网络不需要）
-#                           默认 false：只做 VPN 共存管理（保护路由修复 + GP DNS 守护）
+# Flags:
+#   --proxy-for-aws-vpn    enable proxy mode (needed on home networks, not on office networks)
+#                          default false: VPN coexistence management only (protected-route
+#                          repair + GP DNS guard)
 #
-# 原理 (代理模式):
-#   1. 通过 brook(socks5 1080) 解析 AWS VPN endpoint 当前 IP
-#   2. 动态生成 sing-box 配置（把 IP 写入 ip_cidr 规则，确保 IP 直连也走代理）
-#   3. 启动 sing-box TUN(utun101, auto_route=false)
-#   4. 把 endpoint IP 的主机路由指向 utun101（精准导流，不影响其他流量）
-#   5. 后台监控并修复保护路由（覆盖 GP/其他 VPN 的网段冲突）
-#   6. 退出时(trap)自动删除路由 + 停止 sing-box
+# How it works (proxy mode):
+#   1. Resolve the current AWS VPN endpoint IP through brook (socks5 1080)
+#   2. Generate the sing-box config dynamically (write the IPs into ip_cidr rules so
+#      direct-to-IP traffic also goes through the proxy)
+#   3. Start the sing-box TUN (utun101, auto_route=false)
+#   4. Point the endpoint IP host routes at utun101 (surgical steering, no other traffic touched)
+#   5. Background guard monitors and repairs protected routes (covers subnet conflicts
+#      with GP and other VPNs)
+#   6. On exit (trap), routes are removed and sing-box is stopped automatically
 #
-# VPN 共存（始终运行，与代理模式无关）:
-#   - 保护路由修复守护：自动探测各 VPN 接口，修复网段冲突
-#   - GP 内部域名 DNS 守护：用 GP DNS 解析内部域名并更新 /etc/hosts
+# VPN coexistence (always running, independent of proxy mode):
+#   - Protected-route repair guard: detects each VPN interface automatically, repairs subnet conflicts
+#   - GP internal-domain DNS guard: resolves internal domains via GP DNS and updates /etc/hosts
 #
 
 set -euo pipefail
 
-# 切到脚本所在目录，保证 ./sing-box、./sing-box-aws-vpn.json 等相对路径在任意目录下运行都有效
+# cd to the script's own directory so relative paths (./sing-box, ./sing-box-aws-vpn.json,
+# etc.) work no matter where the script is invoked from
 cd "$(dirname "$0")"
 
-# ===== 代理方案配置 =====
+# ===== Proxy scheme configuration =====
 SING_BOX="./sing-box"
 CONFIG="./sing-box-aws-vpn.json"
 TUN_IF="utun101"
 BROOK_SOCKS="socks5h://127.0.0.1:1080"
-# VPN_BASE（AWS VPN endpoint）在 config.sh（共享库 source 时自动加载，已 gitignore）
+# VPN_BASE (the AWS VPN endpoint) lives in config.sh (auto-loaded when the shared
+# library is sourced; gitignored)
 
-# ===== source 共享库（STATE_DIR 必须在 source 前设置） =====
+# ===== Source the shared library (STATE_DIR must be set before sourcing) =====
 STATE_DIR="/tmp/aws-vpn-proxy"
 source ./vpn-coexisting-shared.sh
 
-# ===== 代理方案 state 文件 =====
+# ===== Proxy scheme state files =====
 RESOLVED_IPS_FILE="$STATE_DIR/resolved_ips"
 SINGBOX_PID_FILE="$STATE_DIR/singbox.pid"
 
-# ===== 解析参数 =====
+# ===== Parse arguments =====
 parse_coexisting_args "$@"
 
-# ===== 检查 root =====
+# ===== Check root =====
 if [ "$(id -u)" -ne 0 ]; then
-  err "需要 root 权限（建 TUN 接口）。请用: sudo bash $0"
+  err "Root privileges required (to create the TUN interface). Use: sudo bash $0"
   exit 1
 fi
 
-# ===== 初始化 =====
+# ===== Initialization =====
 init_coexisting
 
-# ===== 依赖检查 =====
+# ===== Dependency checks =====
 if $PROXY_FOR_AWS_VPN; then
-  [ -x "$SING_BOX" ] || { err "找不到 sing-box: $SING_BOX"; exit 1; }
-  [ -f "$CONFIG" ] || { err "找不到配置: $CONFIG"; exit 1; }
-  # 检查 brook 是否在监听 1080
+  [ -x "$SING_BOX" ] || { err "sing-box not found: $SING_BOX"; exit 1; }
+  [ -f "$CONFIG" ] || { err "config not found: $CONFIG"; exit 1; }
+  # Check that brook is listening on 1080
   if ! nc -z -w 2 127.0.0.1 1080 2>/dev/null; then
-    err "brook socks5 端口 1080 未监听。请先启动 Brook。"
+    err "brook socks5 port 1080 is not listening. Start Brook first."
     exit 1
   fi
-  ok "依赖检查通过 (sing-box + brook)"
+  ok "Dependency checks passed (sing-box + brook)"
 fi
 
-# ===== 运行锁 =====
+# ===== Run lock =====
 acquire_coexisting_lock
 
-# ===== 清理函数 =====
+# ===== Cleanup function =====
 cleanup() {
-  set +e  # 清理必须完整跑完（尤其要释放运行锁），任何单步失败都不中断
-  log "开始清理..."
+  set +e  # cleanup must run to completion (especially releasing the run lock); no single failure may abort it
+  log "Starting cleanup..."
 
-  # ---- 代理特定清理 ----
-  # 删除 endpoint 路由
+  # ---- Proxy-specific cleanup ----
+  # Remove endpoint routes
   if [ -f "$RESOLVED_IPS_FILE" ]; then
     while IFS= read -r ip; do
       [ -z "$ip" ] && continue
       if route -n get "$ip" 2>/dev/null | grep -q "$TUN_IF"; then
-        route -n delete -host "$ip" 2>/dev/null && ok "已删除路由 $ip -> $TUN_IF" || warn "删除路由 $ip 失败"
+        route -n delete -host "$ip" 2>/dev/null && ok "Removed route $ip -> $TUN_IF" || warn "Failed to remove route $ip"
       fi
     done < "$RESOLVED_IPS_FILE"
     rm -f "$RESOLVED_IPS_FILE"
   fi
 
-  # 停止 sing-box
+  # Stop sing-box
   if [ -f "$SINGBOX_PID_FILE" ]; then
     SB_PID=$(cat "$SINGBOX_PID_FILE" 2>/dev/null || true)
     if [ -n "$SB_PID" ] && kill -0 "$SB_PID" 2>/dev/null; then
-      log "停止 sing-box (PID $SB_PID)..."
+      log "Stopping sing-box (PID $SB_PID)..."
       kill "$SB_PID" 2>/dev/null || true
       sleep 1
       kill -9 "$SB_PID" 2>/dev/null || true
-      ok "sing-box 已停止"
+      ok "sing-box stopped"
     fi
     rm -f "$SINGBOX_PID_FILE"
   fi
 
-  # 清理指向 utun101 的残留路由
+  # Clean up leftover routes pointing at utun101
   netstat -rn -f inet 2>/dev/null | awk -v tun="$TUN_IF" 'NR>2 && $1 !~ /^(default|default-link)/ && $4==tun {print $1}' | while read -r dest; do
     case "$dest" in
       */*) ;;
-      *) route -n delete -host "$dest" 2>/dev/null && ok "清理残留路由 $dest" || true ;;
+      *) route -n delete -host "$dest" 2>/dev/null && ok "Cleaned up leftover route $dest" || true ;;
     esac
   done
 
-  # ---- 通用清理 ----
+  # ---- Generic cleanup ----
   coexisting_cleanup
 
-  ok "清理完成。再见 👋"
+  ok "Cleanup done. Bye 👋"
 }
-# EXIT 统一做清理；INT/TERM 只负责退出（exit 会触发 EXIT trap），避免 cleanup 跑两遍
+# EXIT does all the cleanup; INT/TERM only exit (exit fires the EXIT trap), so cleanup never runs twice
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ===== 步骤 0: 清理上次残留状态（幂等） =====
-log "步骤 0: 清理上次残留状态..."
-# 通用清理：残留守护进程 + /etc/hosts + 保护路由
+# ===== Step 0: clean up state left over from the last run (idempotent) =====
+log "Step 0: Cleaning up state from the previous run..."
+# Generic cleanup: stale daemons + /etc/hosts + protected routes
 coexisting_step0_cleanup
 
-# 代理特定步骤 0
+# Proxy-specific step 0
 OLD_SB=$(pgrep -f "sing-box run -c $CONFIG" 2>/dev/null || true)
 if [ -n "$OLD_SB" ]; then
-  warn "发现旧的 sing-box 进程 (PID $OLD_SB)，先停止"
+  warn "Found an old sing-box process (PID $OLD_SB), stopping it first"
   kill "$OLD_SB" 2>/dev/null || true
   sleep 1
   kill -9 "$OLD_SB" 2>/dev/null || true
 fi
-log "清理指向 $TUN_IF 的旧路由..."
+log "Cleaning up old routes pointing at $TUN_IF..."
 netstat -rn -f inet 2>/dev/null | awk -v tun="$TUN_IF" 'NR>2 && $1 !~ /^(default|default-link)/ && $4==tun {print $1}' | while read -r dest; do
   case "$dest" in
     */*) ;;
-    *) route -n delete -host "$dest" 2>/dev/null && ok "删除旧路由 $dest" || true ;;
+    *) route -n delete -host "$dest" 2>/dev/null && ok "Removed old route $dest" || true ;;
   esac
 done
 : > "$RESOLVED_IPS_FILE"
 
 # ========================================================================
-# 代理模式：brook + sing-box
+# Proxy mode: brook + sing-box
 # ========================================================================
 if $PROXY_FOR_AWS_VPN; then
 
-  # ===== 步骤 1: 解析 AWS endpoint IP（经 brook 远程解析） =====
-  log "步骤 1: 通过 brook 解析 AWS VPN endpoint IP..."
+  # ===== Step 1: resolve the AWS endpoint IP (remotely, via brook) =====
+  log "Step 1: Resolving the AWS VPN endpoint IP via brook..."
   IPS=""
   for i in $(seq 1 10); do
     PREFIX=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
@@ -164,16 +169,16 @@ if $PROXY_FOR_AWS_VPN; then
   IP_COUNT=$(echo "$UNIQUE_IPS" | wc -l | tr -d ' ')
 
   if [ "$IP_COUNT" -eq 0 ]; then
-    err "无法解析 endpoint IP。请检查 brook(1080) 是否正常。"
+    err "Failed to resolve the endpoint IP. Check that brook (1080) is working."
     exit 1
   fi
 
-  ok "解析到 $IP_COUNT 个 endpoint IP:"
+  ok "Resolved $IP_COUNT endpoint IP(s):"
   for ip in $UNIQUE_IPS; do echo "   - $ip"; done
 
-  # ===== 步骤 2: 动态生成 sing-box 配置（写入 ip_cidr 规则） =====
-  log "步骤 2: 动态生成 sing-box 配置（写入 endpoint IP 到 ip_cidr 规则）..."
-  # 构建 ip_cidr 数组（每个 IP 加 /32）
+  # ===== Step 2: generate the sing-box config dynamically (write ip_cidr rules) =====
+  log "Step 2: Generating the sing-box config dynamically (writing endpoint IPs into ip_cidr rules)..."
+  # Build the ip_cidr array (append /32 to each IP)
   IP_CIDR_JSON=""
   for ip in $UNIQUE_IPS; do
     if [ -n "$IP_CIDR_JSON" ]; then
@@ -182,19 +187,23 @@ if $PROXY_FOR_AWS_VPN; then
     IP_CIDR_JSON="$IP_CIDR_JSON\"${ip}/32\""
   done
 
-  # 备份原始配置（仅首次创建 .orig，保留一份未被脚本修改过的"黄金母版"）
-  # 之后每次都用原子写（temp + os.replace），保证配置文件永远不会被写坏到一半
+  # Back up the pristine config (create .orig only once, keeping an untouched "golden master")
+  # Afterwards every write is atomic (temp file + os.replace), so the config can never
+  # end up half-written
   CONFIG_ORIG="${CONFIG}.orig"
   if [ ! -f "$CONFIG_ORIG" ]; then
-    cp "$CONFIG" "$CONFIG_ORIG" && ok "已备份原始配置到 $CONFIG_ORIG"
+    cp "$CONFIG" "$CONFIG_ORIG" && ok "Backed up the original config to $CONFIG_ORIG"
   fi
 
-  # 记住当前配置文件的权限，写完后恢复（见 PYEOF 下方的说明）
+  # Remember the current config file's permissions and restore them after writing
+  # (see the note below the PYEOF block)
   CONFIG_MODE=$(stat -f '%Lp' "$CONFIG" 2>/dev/null || echo 644)
 
-  # 用 python3 动态更新配置文件的 ip_cidr 规则
-  # 注意：变量通过环境变量传入，避免 shell 变量展开时的引号冲突
-  # 原子写：先写到同目录临时文件，再 os.replace 原子替换（同文件系统保证原子性）
+  # Update the ip_cidr rules in the config with python3
+  # Note: variables are passed via environment variables to avoid quoting conflicts
+  # during shell expansion
+  # Atomic write: temp file in the same directory, then os.replace (atomic on the same
+  # filesystem)
   CONFIG_PATH="$CONFIG" IP_CIDR_LIST="$IP_CIDR_JSON" python3 <<'PYEOF'
 import json, os, tempfile
 config_path = os.environ['CONFIG_PATH']
@@ -204,10 +213,10 @@ ip_cidr_list = [s.strip().strip('"') for s in ip_cidr_str.split(',') if s.strip(
 with open(config_path, 'r') as f:
     config = json.load(f)
 
-# 结构校验：缺失关键字段就报错，避免写出无效配置
-assert isinstance(config, dict), "配置根不是 object"
-assert "route" in config and isinstance(config["route"], dict), "缺少 route 节点"
-assert "rules" in config["route"] and isinstance(config["route"]["rules"], list), "缺少 route.rules 数组"
+# Structure validation: error out if required fields are missing, avoiding an invalid config
+assert isinstance(config, dict), "config root is not an object"
+assert "route" in config and isinstance(config["route"], dict), "missing route section"
+assert "rules" in config["route"] and isinstance(config["route"]["rules"], list), "missing route.rules array"
 
 ip_cidr_rule = {"ip_cidr": ip_cidr_list, "outbound": "brook-proxy"}
 rules = config["route"]["rules"]
@@ -220,7 +229,7 @@ for i, rule in enumerate(rules):
 if not updated:
     rules.append(ip_cidr_rule)
 
-# 原子写：同目录临时文件 → os.replace
+# Atomic write: temp file in the same directory → os.replace
 dirname = os.path.dirname(os.path.abspath(config_path))
 fd, tmp = tempfile.mkstemp(dir=dirname, prefix=".sing-box-")
 try:
@@ -231,103 +240,104 @@ except Exception:
     try: os.unlink(tmp)
     except OSError: pass
     raise
-print("  ip_cidr 规则已更新:", ip_cidr_list)
+print("  ip_cidr rules updated:", ip_cidr_list)
 PYEOF
 
-  # 脚本以 sudo 运行，mkstemp 写出的配置文件属 root 且权限 600，真实用户会读不了
-  # （git diff 都报 Permission denied）。把所有权还给真实用户、权限恢复原样。
-  # .orig 首次 cp 时也是 root 创建的，一并处理。
+  # The script runs under sudo; the mkstemp-written config ends up root-owned with mode
+  # 600, unreadable by the real user (even `git diff` would report Permission denied).
+  # Give ownership back to the real user and restore the original mode.
+  # The .orig created by the first cp is root-owned too; handle both.
   if [ -n "${SUDO_USER:-}" ]; then
     chown "$SUDO_USER:staff" "$CONFIG" "$CONFIG_ORIG" 2>/dev/null || true
   fi
   chmod "$CONFIG_MODE" "$CONFIG" 2>/dev/null || true
 
-  # 校验配置；失败则从 .orig 恢复，保证下次启动有个干净基线
+  # Validate the config; restore from .orig on failure so the next start has a clean baseline
   if ! "$SING_BOX" check -c "$CONFIG" 2>/dev/null; then
-    err "配置校验失败"
+    err "Config validation failed"
     if [ -f "$CONFIG_ORIG" ]; then
-      cp "$CONFIG_ORIG" "$CONFIG" && warn "已从 $CONFIG_ORIG 恢复原始配置"
+      cp "$CONFIG_ORIG" "$CONFIG" && warn "Restored the original config from $CONFIG_ORIG"
     fi
     exit 1
   fi
-  ok "配置校验通过"
+  ok "Config validation passed"
 
-  # ===== 步骤 3: 启动 sing-box =====
-  log "步骤 3: 启动 sing-box (TUN $TUN_IF)..."
+  # ===== Step 3: start sing-box =====
+  log "Step 3: Starting sing-box (TUN $TUN_IF)..."
   SB_LOG="$STATE_DIR/singbox.log"
   : > "$SB_LOG"
-  # 直接重定向到日志文件：不要用 "... | tee"，否则 $! 拿到的是 tee 的 PID，
-  # 会导致 cleanup 杀错进程、sing-box 变孤儿继续持有 utun101
+  # Redirect straight to the log file: don't use "... | tee", otherwise $! is tee's PID,
+  # cleanup would kill the wrong process, and sing-box would be orphaned still holding utun101
   "$SING_BOX" run -c "$CONFIG" >"$SB_LOG" 2>&1 &
   SB_PID=$!
   echo "$SB_PID" > "$SINGBOX_PID_FILE"
 
   sleep 2
   if ! ifconfig "$TUN_IF" >/dev/null 2>&1; then
-    err "sing-box 启动后 $TUN_IF 接口未出现。日志:"
+    err "The $TUN_IF interface did not appear after starting sing-box. Log:"
     tail -20 "$SB_LOG"
     exit 1
   fi
-  ok "sing-box 已启动 (PID $SB_PID)，TUN 接口 $TUN_IF 就绪"
+  ok "sing-box started (PID $SB_PID), TUN interface $TUN_IF ready"
 
-  # ===== 步骤 4: 添加 endpoint 主机路由 =====
-  log "步骤 4: 添加 endpoint 主机路由 -> $TUN_IF..."
+  # ===== Step 4: add endpoint host routes =====
+  log "Step 4: Adding endpoint host routes -> $TUN_IF..."
   for ip in $UNIQUE_IPS; do
     if route -n get "$ip" 2>/dev/null | grep -q "$TUN_IF"; then
-      warn "$ip 已在 $TUN_IF 上，跳过"
+      warn "$ip is already on $TUN_IF, skipping"
     else
-      route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null && ok "路由: $ip -> $TUN_IF" || warn "添加路由 $ip 失败"
+      route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null && ok "Route: $ip -> $TUN_IF" || warn "Failed to add route $ip"
     fi
   done
 
-  # ===== 步骤 5: 验证 endpoint 连通性 =====
-  log "步骤 5: 验证 endpoint 连通性..."
+  # ===== Step 5: verify endpoint reachability =====
+  log "Step 5: Verifying endpoint reachability..."
   sleep 1
   for ip in $UNIQUE_IPS; do
     if nc -z -w 4 "$ip" 443 2>/dev/null; then
-      ok "  $ip:443 TCP 可达 ✅"
+      ok "  $ip:443 TCP reachable ✅"
     else
-      warn "  $ip:443 TCP 不可达（UDP 可能仍通）"
+      warn "  $ip:443 TCP unreachable (UDP may still work)"
     fi
   done
 
-fi  # ---- 结束代理模式 ----
+fi  # ---- end proxy mode ----
 
 # ========================================================================
-# VPN 共存：保护路由修复 + GP 内部域名 DNS 守护（始终运行）
+# VPN coexistence: protected-route repair + GP internal-domain DNS guard (always running)
 # ========================================================================
 
-# 启动路由守护进程（修复保护路由冲突）
-log "步骤 6: 启动路由守护进程（监控保护路由冲突，自动探测接口）..."
+# Start the route guard daemon (repairs protected-route conflicts)
+log "Step 6: Starting the route guard daemon (monitors protected-route conflicts, auto-detects interfaces)..."
 start_route_guard
 
-# 立即尝试修复一次保护路由
-log "步骤 7: 立即修复一次保护路由（只输出实际修复的条目）..."
+# Repair the protected routes once right away
+log "Step 7: Repairing protected routes once (prints only what was actually repaired)..."
 fix_protected_routes_once
-log "（无输出 = 路由已正确或接口未就绪；未就绪的条目，守护进程会在 VPN 连上后自动修复）"
+log "(no output = routes already correct or interfaces not ready; the guard will repair those automatically once the VPN is up)"
 
-# 启动 DNS 守护进程（GP 内部域名解析）
-log "步骤 8: 启动 DNS 守护进程（GP 内部域名解析）..."
+# Start the DNS guard daemon (GP internal-domain resolution)
+log "Step 8: Starting the DNS guard daemon (GP internal-domain resolution)..."
 start_dns_guard
 
-# ===== 状态展示 =====
+# ===== Status display =====
 echo ""
 if $PROXY_FOR_AWS_VPN; then
   echo -e "${GREEN}========================================${NC}"
-  echo -e "${GREEN}  AWS VPN 代理已就绪！(sing-box 方案)${NC}"
+  echo -e "${GREEN}  AWS VPN proxy is ready! (sing-box scheme)${NC}"
   echo -e "${GREEN}========================================${NC}"
 else
   echo -e "${GREEN}========================================${NC}"
-  echo -e "${GREEN}  VPN 共存管理已就绪！${NC}"
+  echo -e "${GREEN}  VPN coexistence management is ready!${NC}"
   echo -e "${GREEN}========================================${NC}"
   echo ""
-  echo -e "  代理模式: ${YELLOW}关闭${NC}（公司网络，无需代理 AWS VPN）"
-  echo -e "  如需启用代理: sudo bash $0 --proxy-for-aws-vpn"
+  echo -e "  Proxy mode: ${YELLOW}off${NC} (office network; no need to proxy the AWS VPN)"
+  echo -e "  To enable the proxy: sudo bash $0 --proxy-for-aws-vpn"
 fi
 
 echo ""
 if $PROXY_FOR_AWS_VPN; then
-  echo "现在请打开 AWS VPN Client 连接。"
+  echo "Now open the AWS VPN Client and connect."
   echo ""
 fi
 
@@ -335,20 +345,20 @@ show_coexisting_status
 
 if $PROXY_FOR_AWS_VPN; then
   echo ""
-  echo "代理端点 IP:"
+  echo "Proxied endpoint IPs:"
   for ip in $UNIQUE_IPS; do echo "  - $ip"; done
   echo ""
-  echo "sing-box PID: $SB_PID (日志: $SB_LOG)"
+  echo "sing-box PID: $SB_PID (log: $SB_LOG)"
 fi
 RG_PID=$(cat "$ROUTE_GUARD_PID_FILE" 2>/dev/null || echo ?)
 DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)
-echo "路由守护 PID: $RG_PID (日志: $STATE_DIR/route_guard.log)"
-echo "DNS 守护 PID: $DG_PID (日志: $STATE_DIR/dns_guard.log)"
-echo "按 Ctrl+C 退出，会自动清理路由 + /etc/hosts + 停止 sing-box。"
+echo "Route guard PID: $RG_PID (log: $STATE_DIR/route_guard.log)"
+echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
+echo "Press Ctrl+C to exit; routes + /etc/hosts are cleaned up and sing-box stopped automatically."
 echo ""
 
-# 持续运行
-log "运行中... (Ctrl+C 退出)"
+# Keep running
+log "Running... (Ctrl+C to exit)"
 if $PROXY_FOR_AWS_VPN; then
   wait "$SB_PID" 2>/dev/null || true
 else

@@ -1,275 +1,290 @@
-# 网络排查方法论（小白版）
+# Network Troubleshooting Methodology (Beginner's Guide)
 
-> 基于 AWS VPN 代理方案中遇到的真实问题总结。适用于任何"连不上网络"的场景。
+> Summarized from real problems encountered with the AWS VPN proxy scheme. Applies to
+> any "can't connect" scenario.
 
-## 核心心法：分层排查 + 二分定位
+## The core approach: layered checks + binary localization
 
-网络问题就像"快递送不到"，要一层层查：地址错了？路口堵了？还是收件人不在？
+A network problem is like a "package that never arrives": check layer by layer — wrong
+address? blocked road? or the recipient isn't there?
 
-按这个顺序排查：
+Check in this order:
 
 ```
-1. DNS 解析     → "查地址簿" → 域名能解析到 IP 吗？
-2. 路由走向     → "查快递路线" → 流量走对网卡了吗？
-3. TCP 连通性   → "查能不能打通电话" → 端口能连吗？
-4. 应用层       → "查说话对不对" → 连上了但报什么错？
+1. DNS resolution   → "check the address book" → does the domain resolve to an IP?
+2. Route direction  → "check the delivery route" → does the traffic take the right interface?
+3. TCP connectivity → "check the phone line" → does the port connect?
+4. Application layer → "check what's being said" → connected, but what's the error?
 ```
 
-## 三个黄金排查命令
+## The three golden troubleshooting commands
 
-记住这三个，能解决 80% 的网络问题：
+Remember these three; they solve 80% of network problems:
 
 ```bash
-# 1. 查地址（DNS）—— 域名能不能解析到 IP
-dig +short 某个域名
+# 1. Look up the address (DNS) — does the domain resolve to an IP
+dig +short some-domain
 
-# 2. 查路线（路由）—— 流量走哪个网卡
-route -n get 某个IP
+# 2. Look up the route — which interface does the traffic take
+route -n get some-IP
 
-# 3. 查连通（TCP）—— 端口通不通
-nc -z -w 4 某个IP 端口
+# 3. Check connectivity (TCP) — does the port connect
+nc -z -w 4 some-IP port
 ```
 
-## 第一层：DNS 解析（"查地址簿"）
+## Layer 1: DNS resolution ("checking the address book")
 
-### 症状
+### Symptoms
 - `Unknown host`
-- 网页打不开
-- 数据库连接报域名找不到
+- Pages won't open
+- Database connection reports the domain can't be found
 
-### 排查命令
+### Commands
 ```bash
-# 查域名对应的 IP
-dig +short 某个域名
-nslookup 某个域名
+# Find the IP for a domain
+dig +short some-domain
+nslookup some-domain
 
-# 查系统当前用哪个 DNS 服务器
+# Find which DNS server the system currently uses
 scutil --dns | grep "nameserver\["
 ```
 
-### 判断逻辑
+### Decision logic
 ```
-dig 能解析到 IP 吗？
-  → 不能：DNS 问题
-      → 检查系统 DNS 是谁（scutil --dns）
-      → 可能是某个 VPN 抢占了系统 DNS
-      → 可能需要用特定的 DNS 服务器（如 VPN 内部 DNS）
-  → 能：进入下一层
-```
-
-### 看懂输出
-```
-dig +short 域名
-10.99.0.56       ← 有这行 = DNS 正常，IP 是这个
-（空）              ← 空 = DNS 解析失败
+Does dig resolve to an IP?
+  → No: DNS problem
+      → check who the system DNS is (scutil --dns)
+      → some VPN may have hijacked the system DNS
+      → a specific DNS server may be needed (e.g. the VPN's internal DNS)
+  → Yes: proceed to the next layer
 ```
 
-### 真实案例
-- **RDS 报 "Unknown host"** → `dig` 发现系统 DNS 解析不了 → 发现是 Tailscale 的 MagicDNS（`100.100.100.100`）抢了系统 DNS，它解析不了 RDS 域名
-- **GP 内部网页打不开** → `dig` 解析不到 → 发现该域名是 GP 私有域名，必须用 GP 的内部 DNS（`GP_DNS_SERVERS`，见 config.sh）才能解析
-- **RDS 私有 IP 公网可查** → AWS RDS 的域名是公网注册的，DNS 返回私有 IP（`10.x.x.x`）。这是 AWS 有意设计，无需 VPN DNS 也能解析到 IP，但只有能路由到该私有 IP 的网络（VPN/VPC 内）才能访问
+### Reading the output
+```
+dig +short domain
+10.99.0.56         ← this line present = DNS works, this is the IP
+(empty)            ← empty = DNS resolution failed
+```
 
-## 第二层：路由走向（"查快递走哪条路"）
+### Real cases
+- **RDS reports "Unknown host"** → `dig` shows system DNS can't resolve → turns out
+  Tailscale's MagicDNS (`100.100.100.100`) hijacked the system DNS, and it can't resolve
+  RDS domains
+- **GP intranet site won't open** → `dig` can't resolve → turns out the domain is a GP
+  private domain that only GP's internal DNS (`GP_DNS_SERVERS`, see config.sh) can resolve
+- **RDS private IPs are publicly queryable** → AWS RDS domains are publicly registered;
+  DNS returns a private IP (`10.x.x.x`). This is intentional AWS design: the IP resolves
+  without VPN DNS, but only a network (VPN/VPC) that can route to that private IP can
+  actually reach it
 
-### 症状
+## Layer 2: Route direction ("checking which road the delivery takes")
+
+### Symptoms
 - `Connection timed out`
 - `Connection reset`
-- 时通时不通
-- 能 ping 通但连不上
+- Intermittently working
+- Ping works but connections fail
 
-### 排查命令
+### Commands
 ```bash
-# 查某个 IP 的流量走哪个网卡
-route -n get 某个IP
+# Find which interface a given IP's traffic takes
+route -n get some-IP
 
-# 看所有路由表（看可能的路线）
+# See the whole routing table (the possible roads)
 netstat -rn -f inet
 
-# 查看所有 utun 接口（VPN 的虚拟网卡）
+# List all utun interfaces (the VPN virtual NICs)
 for u in $(ifconfig | grep "^utun" | sed 's/:.*//'); do
   ip=$(ifconfig $u 2>/dev/null | grep "inet " | awk '{print $2}')
   [ -n "$ip" ] && echo "$u: $ip"
 done
 ```
 
-### 判断逻辑
+### Decision logic
 ```
-流量走对网卡了吗？
-  → 走错了：路由冲突
-      → 有多个 VPN 时，某个 VPN 推送的网段可能覆盖了目标 IP
-      → 用 host 路由（/32）覆盖网段路由（更精确的优先）
-      → 命令: sudo route -n add -host 目标IP -interface 正确的网卡
-  → 走对了：进入下一层
+Is the traffic on the right interface?
+  → Wrong interface: route conflict
+      → with multiple VPNs, some VPN's pushed subnet may cover the destination IP
+      → a host route (/32) overrides subnet routes (the more specific wins)
+      → command: sudo route -n add -host destination-IP -interface correct-interface
+  → Right interface: proceed to the next layer
 ```
 
-### 看懂输出
+### Reading the output
 ```
 route -n get 10.99.0.56
-  interface: utun8    ← 流量走这个网卡（正确）
-  interface: utun5    ← 走错网卡了（被别的 VPN 截走）
-  interface: en0      ← 走本地网卡（可能被 GFW 拦截）
+  interface: utun8    ← traffic takes this interface (correct)
+  interface: utun5    ← wrong interface (hijacked by another VPN)
+  interface: en0      ← local interface (may be blocked by the GFW)
 ```
 
-### 路由优先级（重要）
-- **更精确的路由优先**：host 路由（`/32`）> 网段路由（`/24` > `/16` > `/8`）> 默认路由（`/0`）
-- 所以用 `route -n add -host IP`（/32）能覆盖任何网段路由
-- 这是我们解决 GP 网段冲突的核心方法
+### Route precedence (important)
+- **More specific routes win**: host routes (`/32`) > subnet routes (`/24` > `/16` > `/8`) > default route (`/0`)
+- That's why `route -n add -host IP` (/32) can override any subnet route
+- This is the core technique for solving GP subnet conflicts
 
-### 真实案例
-- **RDS Connection reset** → `route -n get 10.99.0.56` 发现走 utun5（GP）而不是 utun8（AWS VPN）→ GP 推了 `10.99.0/22` 网段冲突 → 加 host 路由 `sudo route -n add -host 10.99.0.56 -interface utun8` 修复
-- **AWS VPN 连不上** → `route -n get endpoint IP` 发现走 en0（本地网卡）→ 被 GFW 拦截 → 需要走 utun101（sing-box 代理）
+### Real cases
+- **RDS Connection reset** → `route -n get 10.99.0.56` shows utun5 (GP) instead of
+  utun8 (AWS VPN) → GP pushed `10.99.0/22` which conflicts → fixed by adding the host
+  route `sudo route -n add -host 10.99.0.56 -interface utun8`
+- **AWS VPN won't connect** → `route -n get endpoint IP` shows en0 (local) → blocked by
+  the GFW → needs to go via utun101 (the sing-box proxy)
 
-## 第三层：TCP 连通性（"查能不能打通电话"）
+## Layer 3: TCP connectivity ("checking whether the phone connects")
 
-### 症状
-- 连不上
-- 超时
+### Symptoms
+- Can't connect
+- Timeouts
 
-### 排查命令
+### Commands
 ```bash
-# 测 TCP 端口通不通
-nc -z -w 4 某个IP 端口
+# Test whether a TCP port connects
+nc -z -w 4 some-IP port
 
-# ping 看网络通不通（注意：很多服务器禁 ping）
-ping -c 3 某个IP
+# ping for basic reachability (note: many servers block ping)
+ping -c 3 some-IP
 
-# 带代理测试（排除代理问题）
-curl -x socks5h://127.0.0.1:1080 -o /dev/null -w "%{http_code}\n" https://某域名
+# Test through the proxy (to rule the proxy in/out)
+curl -x socks5h://127.0.0.1:1080 -o /dev/null -w "%{http_code}\n" https://some-domain
 ```
 
-### 判断逻辑
+### Decision logic
 ```
-nc 能连上吗？
-  → 不能：网络层问题
-      → 回到第二层查路由
-      → 检查防火墙/安全组
-  → 能：网络通了，进入应用层
+Does nc connect?
+  → No: network-layer problem
+      → go back to layer 2 and check routing
+      → check firewall/security groups
+  → Yes: network is fine, proceed to the application layer
 ```
 
-### 看懂输出
+### Reading the output
 ```
 nc -z -w 4 10.99.0.56 5432
-succeeded!          ← 通了
-timed out           ← 不通
+succeeded!          ← connected
+timed out           ← not connected
 ```
 
-### 真实案例
-- **验证 AWS endpoint 是否可达** → `nc -z endpoint 443` 测出来 succeeded，证明网络层通，问题在别处
-- **验证 brook 代理是否正常** → `curl -x socks5h://127.0.0.1:1080 google.com` 返回 200，证明代理链路正常
+### Real cases
+- **Verifying the AWS endpoint is reachable** → `nc -z endpoint 443` succeeded, proving
+  the network layer is fine and the problem is elsewhere
+- **Verifying the brook proxy works** → `curl -x socks5h://127.0.0.1:1080 google.com`
+  returned 200, proving the proxy chain works
 
-## 第四层：应用层（"查说话对不对"）
+## Layer 4: Application layer ("checking whether what's said is right")
 
-### 症状
-- 能连上但报错（SSL error / 认证失败 / 404 / 502）
+### Symptoms
+- Connects but reports errors (SSL error / auth failure / 404 / 502)
 
-### 排查命令
+### Commands
 ```bash
-# 看详细的 HTTP 通信过程
-curl -v https://某个域名
+# See the full HTTP conversation
+curl -v https://some-domain
 
-# 看 TLS 握手过程
-openssl s_client -connect 某个IP:443
+# Watch the TLS handshake
+openssl s_client -connect some-IP:443
 
-# 看应用日志
+# Read the application logs
 tail -f /tmp/aws-vpn-proxy/singbox.log
 tail -f /tmp/aws-vpn-proxy/route_guard.log
 ```
 
-### 判断逻辑
+### Decision logic
 ```
-连上了但报什么错？
-  → SSL error: 可能是路由到错误的服务器，或中间有代理干扰
-  → 认证失败: 检查用户名密码/证书
-  → 404/502: 服务端问题，不是网络问题
+Connected, but what's the error?
+  → SSL error: possibly routed to the wrong server, or a proxy is interfering
+  → auth failure: check username/password/certificate
+  → 404/502: a server-side problem, not a network problem
 ```
 
-### 真实案例
-- **curl google 返回 000** → 不是网络问题，是 DNS 解析到的 IP 不对（本地 DNS 被污染）
-- **AWS endpoint 的 TLS 超时** → 其实是正常的，endpoint 只响应 OpenVPN 协议，不响应普通 TLS
+### Real cases
+- **curl to google returned 000** → not a network problem; DNS resolved to a wrong IP
+  (local DNS polluted)
+- **TLS timeout to the AWS endpoint** → actually normal: the endpoint only speaks the
+  OpenVPN protocol, not plain TLS
 
-## 完整排查流程图
+## The complete troubleshooting flow
 
 ```
-遇到"连不上"问题：
+Facing a "can't connect" problem:
 
-1. dig +short 域名
-   → 解析不到？→ DNS 问题（检查系统 DNS / 换 DNS 服务器）
-   ↓ 能解析到 IP
+1. dig +short domain
+   → doesn't resolve? → DNS problem (check system DNS / switch DNS servers)
+   ↓ resolves to an IP
 2. route -n get IP
-   → 走错网卡？→ 路由冲突（加 host 路由覆盖）
-   ↓ 走对网卡
-3. nc -z IP 端口
-   → 连不上？→ 网络层问题（防火墙/安全组/VPN 没连）
-   ↓ 能连上
-4. curl -v / 看日志
-   → 应用层错误（SSL/认证/404）
+   → wrong interface? → route conflict (add a host route to override)
+   ↓ right interface
+3. nc -z IP port
+   → won't connect? → network-layer problem (firewall/security group/VPN down)
+   ↓ connects
+4. curl -v / read the logs
+   → application-layer error (SSL/auth/404)
 ```
 
-## 常见症状速查表
+## Quick symptom reference
 
-| 症状 | 第一层 dig | 第二层 route | 第三层 nc | 真正原因 | 解决方法 |
+| Symptom | Layer 1 dig | Layer 2 route | Layer 3 nc | Real cause | Fix |
 |---|---|---|---|---|---|
-| Unknown host | ❌ 解析不到 | - | - | DNS 被抢占 | 关 Tailscale DNS / 用内部 DNS |
-| Connection timed out | ✅ | ❌ 走错网卡 | - | 路由冲突 | 加 host 路由 |
-| Connection reset | ✅ | ❌ 走错网卡 | - | 网段冲突 | 加 host 路由覆盖 |
-| SSL error | ✅ | ✅ | ✅ | 中间代理干扰 | 检查代理链路 |
-| 能连上但报错 | ✅ | ✅ | ✅ | 应用层 | 看应用日志 |
+| Unknown host | ❌ doesn't resolve | - | - | DNS hijacked | disable Tailscale DNS / use internal DNS |
+| Connection timed out | ✅ | ❌ wrong interface | - | route conflict | add a host route |
+| Connection reset | ✅ | ❌ wrong interface | - | subnet conflict | add an overriding host route |
+| SSL error | ✅ | ✅ | ✅ | proxy interference | check the proxy chain |
+| Connects but errors | ✅ | ✅ | ✅ | application layer | read the app logs |
 
-## 多 VPN 环境的常见坑
+## Common pitfalls in multi-VPN environments
 
-### 1. DNS 抢占
-- 多个 VPN 都想设系统 DNS，互相覆盖
-- 排查：`scutil --dns` 看当前 DNS 是谁
-- 解决：关掉不需要的 VPN DNS，或用 `/etc/hosts` 固定解析
+### 1. DNS hijacking
+- Multiple VPNs all want to set the system DNS and overwrite each other
+- Diagnose: `scutil --dns` shows who the current DNS is
+- Fix: turn off the DNS of VPNs you don't need, or pin resolutions in `/etc/hosts`
 
-### 2. 网段冲突
-- 多个 VPN 推送重叠的网段（如都推 `10.x.x.x`）
-- 排查：`route -n get IP` 看走哪个网卡
-- 解决：用 host 路由（`/32`）强制指向正确的网卡
+### 2. Subnet conflicts
+- Multiple VPNs push overlapping subnets (e.g. both push `10.x.x.x`)
+- Diagnose: `route -n get IP` shows which interface is used
+- Fix: force the correct interface with a host route (`/32`)
 
-### 3. 默认路由抢占
-- Full Tunnel VPN 抢占 `0.0.0.0/0` 默认路由
-- 排查：`netstat -rn -f inet | grep default`
-- 解决：用更精确的路由覆盖，或改 VPN 配置为 Split Tunnel
+### 3. Default route hijacking
+- A full-tunnel VPN grabs the `0.0.0.0/0` default route
+- Diagnose: `netstat -rn -f inet | grep default`
+- Fix: override with more specific routes, or change the VPN config to split tunnel
 
-### 4. 接口编号变化
-- macOS 的 utun 编号按连接顺序分配，重启后会变
-- 排查：`ifconfig | grep utun` 看实际编号
-- 解决：保持固定的连接顺序，或动态识别接口
+### 4. Interface number changes
+- macOS assigns utun numbers by connection order; they change after a restart
+- Diagnose: `ifconfig | grep utun` shows the actual numbers
+- Fix: keep a fixed connection order, or detect interfaces dynamically
 
-## 实用技巧
+## Practical tips
 
-### 对比"正常"和"异常"
-能连的时候和不能连的时候，路由表差在哪：
+### Compare "working" vs "broken"
+When it works and when it doesn't, where do the routing tables differ:
 ```bash
-# 正常时
+# Working
 netstat -rn -f inet > /tmp/route-normal.txt
-# 异常时
+# Broken
 netstat -rn -f inet > /tmp/route-bad.txt
-# 对比
+# Compare
 diff /tmp/route-normal.txt /tmp/route-bad.txt
 ```
 
-### 看流量实际走向
-sing-box 日志能看到流量经没经过代理：
+### Watch where traffic actually goes
+The sing-box log shows whether traffic passed through the proxy:
 ```bash
 tail -f /tmp/aws-vpn-proxy/singbox.log
-# 看是否有 "outbound/brook-proxy"（走了代理）
-# 还是 "outbound/direct"（没走代理，可能被别的路由截走）
+# look for "outbound/brook-proxy" (went through the proxy)
+# vs "outbound/direct" (didn't; possibly hijacked by another route)
 ```
 
-### 改动后要验证
-改完任何配置，用三个黄金命令重新测一遍：
+### Verify after every change
+After changing any config, re-run the three golden commands:
 ```bash
-dig +short 域名        # DNS 还正常吗
-route -n get IP        # 路由对吗
-nc -z IP 端口          # 还能连吗
+dig +short domain        # does DNS still work
+route -n get IP          # is the route right
+nc -z IP port            # does it still connect
 ```
 
-## 给小白的最后建议
+## Final advice for beginners
 
-1. **不要慌**，按分层顺序查：DNS → 路由 → TCP → 应用
-2. **先确认现象**：是"解析不了"还是"连不上"还是"连上了但报错"
-3. **一次只改一个东西**，改完测一次，避免引入新问题
-4. **善用日志**：`tail -f` 看各种日志，能看到实际发生了什么
-5. **记住三个黄金命令**：`dig` / `route -n get` / `nc -z`
+1. **Don't panic**; check layer by layer: DNS → route → TCP → application
+2. **Pin down the symptom first**: "can't resolve" vs "can't connect" vs "connects but errors"
+3. **Change one thing at a time**, and test after each change to avoid introducing new problems
+4. **Use the logs**: `tail -f` on the various logs shows what's actually happening
+5. **Remember the three golden commands**: `dig` / `route -n get` / `nc -z`

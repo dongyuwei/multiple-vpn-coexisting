@@ -1,15 +1,17 @@
 #!/bin/bash
 #
-# tests/test_netbird.sh — vpn-coexisting-shared.sh 的 NetBird 优先路由单元测试
+# tests/test_netbird.sh — unit tests for the NetBird-first routing in vpn-coexisting-shared.sh
 #
-# 不需要 root、不碰真实路由表和系统状态：
-#   - PATH 前置一个 mock 的 netbird CLI（status/routes list 输出 fixture）
-#   - STATE_DIR 用 mktemp 临时目录，退出时自动清理
-#   - COEXISTING_CONFIG 指向临时最小 config（真实 config.sh 已 gitignore，全新 clone 也能跑）
-# 运行方式: bash tests/test_netbird.sh
+# No root required, never touches the real routing table or system state:
+#   - a mock netbird CLI is prepended to PATH (status/routes list output from a fixture)
+#   - STATE_DIR uses a mktemp temp directory, cleaned up automatically on exit
+#   - COEXISTING_CONFIG points to a minimal temp config (the real config.sh is
+#     gitignored, so tests also run on a fresh clone)
+# Run with: bash tests/test_netbird.sh
 #
-# 本脚本与共享库依赖 bash 特性（进程替换/数组/herestring）；
-# 用 `sh tests/test_netbird.sh` 调用时自动 re-exec 到 bash 重跑
+# Like the shared library, this script relies on bash features (process substitution/
+# arrays/heredocs); when invoked via `sh tests/test_netbird.sh`, it re-execs itself
+# into bash automatically
 if ! eval '( : < <(:) )' 2>/dev/null; then
   exec bash "$0" "$@"
 fi
@@ -18,36 +20,36 @@ set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LIB="$REPO_DIR/vpn-coexisting-shared.sh"
-[ -f "$LIB" ] || { echo "错误: 找不到 $LIB"; exit 1; }
+[ -f "$LIB" ] || { echo "Error: $LIB not found"; exit 1; }
 
 PASS=0
 FAIL=0
 
-# ===== 测试工具 =====
+# ===== Test helpers =====
 
-record() { # record <实际rc> <期望rc> <描述>
+record() { # record <actual rc> <expected rc> <description>
   local rc="$1" expect="$2" desc="$3"
   if [ "$rc" = "$expect" ]; then
     PASS=$((PASS + 1)); echo "PASS  $desc"
   else
-    FAIL=$((FAIL + 1)); echo "FAIL  $desc (rc=$rc, 期望=$expect)"
+    FAIL=$((FAIL + 1)); echo "FAIL  $desc (rc=$rc, expected=$expect)"
   fi
 }
 
-t() { # t <期望rc:0=成功/1=失败> <描述> <命令...>
+t() { # t <expected rc: 0=pass/1=fail> <description> <command...>
   local expect="$1" desc="$2"; shift 2
   "$@" >/dev/null 2>&1
   record "$?" "$expect" "$desc"
 }
 
-# ===== 临时环境（mktemp 隔离，退出清理）=====
+# ===== Temporary environment (mktemp isolation, cleaned up on exit) =====
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/test_netbird.XXXXXX")" || exit 1
 trap 'rm -rf "$TMP_DIR"' EXIT
 STATE_DIR="$TMP_DIR/state"
 mkdir -p "$STATE_DIR"
 
-# mock netbird CLI：status 返回固定 NetBird IP；routes list 输出 fixture
+# Mock netbird CLI: status returns a fixed NetBird IP; routes list emits a fixture
 FIXTURE="$TMP_DIR/fixture.txt"
 cat > "$FIXTURE" <<'EOF'
 Available Networks:
@@ -89,15 +91,16 @@ EOF
 chmod +x "$TMP_DIR/mock/netbird"
 export PATH="$TMP_DIR/mock:$PATH"
 
-echo "== 语法检查 =="
-t 0 "共享库 bash -n"                          bash -n "$LIB"
-t 0 "brook 主脚本 bash -n"                    bash -n "$REPO_DIR/multiple-vpn-coexisting-brook.sh"
-t 0 "tailscale 主脚本 bash -n"                bash -n "$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
+echo "== Syntax checks =="
+t 0 "shared library bash -n"                   bash -n "$LIB"
+t 0 "brook main script bash -n"                bash -n "$REPO_DIR/multiple-vpn-coexisting-brook.sh"
+t 0 "tailscale main script bash -n"            bash -n "$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
 
 echo ""
-echo "== 加载共享库（mock 环境）=="
-# 共享库要求 config.sh（真实配置已 gitignore）：测试指向临时最小配置，
-# 保证全新 clone（无 config.sh）也能跑测试；并验证缺失时明确报错
+echo "== Load the shared library (mock environment) =="
+# The shared library requires config.sh (the real one is gitignored): point the tests
+# at a minimal temp config so a fresh clone (no config.sh) can still run them; also
+# verify the explicit error when it's missing
 TEST_CONFIG="$TMP_DIR/config.sh"
 cat > "$TEST_CONFIG" <<'EOF'
 PINNED_PROTECTED_ROUTES=("203.0.113.10:tencent" "db.example.amazonaws.com:aws")
@@ -107,11 +110,10 @@ GP_IF_IP_PATTERN='^198\.51\.100\.'
 EOF
 export COEXISTING_CONFIG="$TEST_CONFIG"
 source "$LIB"
-echo "加载 OK（STATE_DIR=${STATE_DIR}，config=${COEXISTING_CONFIG}）"
-echo "加载 OK（STATE_DIR=${STATE_DIR}）"
+echo "Loaded OK (STATE_DIR=${STATE_DIR}, config=${COEXISTING_CONFIG})"
 
-# fixture 解析结果应精确为以下内容（Deselected 条目排除、域名小写化、
-# Resolved IPs 转 /32、多域名行拆分）
+# The fixture parse result should be exactly the following (Deselected entries excluded,
+# domains lowercased, Resolved IPs converted to /32, multi-domain lines split)
 scope_matches_expected() {
   local expected actual
   expected=$(printf '%s\n' \
@@ -134,7 +136,7 @@ ttl_cache_hit() {
   [ "$(stat -f %m "$sf")" = "$m1" ]
 }
 
-# _pinned_target_if 决策断言
+# _pinned_target_if decision assertions
 pinned_covered_prefers_nb() {
   [ "$(_pinned_target_if "203.0.113.10" tencent "203.0.113.10" utun100)" = "utun100" ]
 }
@@ -142,7 +144,7 @@ pinned_uncovered_falls_back() {
   local r rt
   r=$(_pinned_target_if "8.8.8.8" tencent "8.8.8.8" utun100)
   rt=$(resolve_target_if tencent)
-  [ -z "$r" ] && return 0   # 目标 VPN 未连接（探测为空）也算回落正确
+  [ -z "$r" ] && return 0   # target VPN not connected (empty probe) also counts as a correct fallback
   [ "$r" = "$rt" ]
 }
 pinned_no_nb_falls_back() {
@@ -151,7 +153,8 @@ pinned_no_nb_falls_back() {
   [ "$r" = "$(resolve_target_if gp)" ]
 }
 
-# NetBird 未安装（PATH 里无 netbird CLI）→ 探测为空 / refresh 失败 / scope 为空 / IP 不命中
+# NetBird not installed (no netbird CLI on PATH) → empty probe / refresh fails / empty
+# scope / IP not matched
 no_netbird_scope_check() (
   export PATH="/usr/bin:/bin"
   STATE_DIR="$TMP_DIR/state-nonb"
@@ -165,7 +168,7 @@ no_netbird_scope_check() (
   exit 0
 )
 
-# NetBird 未安装 → 决策回落到 role 接口
+# NetBird not installed → decisions fall back to the role interface
 no_netbird_falls_back() (
   export PATH="/usr/bin:/bin"
   STATE_DIR="$TMP_DIR/state-nonb"
@@ -178,59 +181,59 @@ no_netbird_falls_back() (
 )
 
 echo ""
-echo "== scope 解析 =="
+echo "== Scope parsing =="
 t 0 "refresh scope"                 _netbird_refresh_scope_cache
-t 0 "scope 内容精确匹配"             scope_matches_expected
-t 0 "TTL 缓存命中（mtime 不变）"     ttl_cache_hit
+t 0 "scope content matches exactly" scope_matches_expected
+t 0 "TTL cache hit (mtime unchanged)" ttl_cache_hit
 
 echo ""
-echo "== CIDR 边界 =="
-t 0 "/16 下边界"                    _ip_in_cidr 198.51.100.0 198.51.100.0/16
-t 0 "/16 上边界"                    _ip_in_cidr 198.51.100.255 198.51.100.0/16
-t 1 "/16 之外"                      _ip_in_cidr 198.52.0.1 198.51.100.0/16
-t 1 "前缀重叠但不同段"               _ip_in_cidr 198.51.100.1 198.50.0.0/16
-t 0 "/32 精确"                      _ip_in_cidr 203.0.113.10 203.0.113.10/32
-t 1 "/32 不同"                      _ip_in_cidr 203.0.113.11 203.0.113.10/32
-t 0 "/0 全通"                       _ip_in_cidr 8.8.8.8 0.0.0.0/0
-t 1 "非法 CIDR"                     _ip_in_cidr 1.2.3.4 "10.0.0.0"
-t 1 "非法 IP"                       _ip_to_int "abc"
+echo "== CIDR boundaries =="
+t 0 "/16 lower bound"               _ip_in_cidr 198.51.100.0 198.51.100.0/16
+t 0 "/16 upper bound"               _ip_in_cidr 198.51.100.255 198.51.100.0/16
+t 1 "outside /16"                   _ip_in_cidr 198.52.0.1 198.51.100.0/16
+t 1 "overlapping prefix, different subnet" _ip_in_cidr 198.51.100.1 198.50.0.0/16
+t 0 "/32 exact"                     _ip_in_cidr 203.0.113.10 203.0.113.10/32
+t 1 "/32 different"                 _ip_in_cidr 203.0.113.11 203.0.113.10/32
+t 0 "/0 matches all"                _ip_in_cidr 8.8.8.8 0.0.0.0/0
+t 1 "invalid CIDR"                  _ip_in_cidr 1.2.3.4 "10.0.0.0"
+t 1 "invalid IP"                    _ip_to_int "abc"
 
 echo ""
-echo "== IP 覆盖判断 =="
-t 0 "选中条目 /32 命中"             _netbird_ip_in_scope 203.0.113.10
-t 0 "Resolved IPs 命中"             _netbird_ip_in_scope 1.2.3.4
-t 1 "未命中"                        _netbird_ip_in_scope 203.0.113.11
-t 1 "Deselected 条目被排除"         _netbird_ip_in_scope 192.168.99.10
+echo "== IP coverage checks =="
+t 0 "selected entry /32 match"      _netbird_ip_in_scope 203.0.113.10
+t 0 "Resolved IPs match"            _netbird_ip_in_scope 1.2.3.4
+t 1 "no match"                      _netbird_ip_in_scope 203.0.113.11
+t 1 "Deselected entries excluded"   _netbird_ip_in_scope 192.168.99.10
 
 echo ""
-echo "== 域名覆盖判断 =="
-t 0 "精确命中"                      _netbird_domain_in_scope repo.example.net
-t 0 "大小写不敏感"                  _netbird_domain_in_scope REPO.EXAMPLE.NET
-t 1 "子域不算精确命中"              _netbird_domain_in_scope sub.a.example.com
-t 1 "不相关域名"                    _netbird_domain_in_scope db.private.example.test
-t 0 "通配 *.corp.example.com 命中子域"   _netbird_domain_in_scope foo.corp.example.com
-t 0 "通配命中多级子域"              _netbird_domain_in_scope a.b.corp.example.com
-t 1 "通配不命中兄弟域"              _netbird_domain_in_scope corp.example.com
+echo "== Domain coverage checks =="
+t 0 "exact match"                   _netbird_domain_in_scope repo.example.net
+t 0 "case-insensitive"              _netbird_domain_in_scope REPO.EXAMPLE.NET
+t 1 "subdomain is not an exact match" _netbird_domain_in_scope sub.a.example.com
+t 1 "unrelated domain"              _netbird_domain_in_scope db.private.example.test
+t 0 "wildcard *.corp.example.com matches a subdomain"   _netbird_domain_in_scope foo.corp.example.com
+t 0 "wildcard matches a multi-level subdomain"          _netbird_domain_in_scope a.b.corp.example.com
+t 1 "wildcard does not match a sibling domain"          _netbird_domain_in_scope corp.example.com
 
 echo ""
-echo "== NetBird 优先决策 =="
-t 0 "IP 被覆盖 → 优先 nb_if"        pinned_covered_prefers_nb
-t 0 "IP 未覆盖 → 回落 role 接口"    pinned_uncovered_falls_back
-t 0 "nb_if 为空 → 回落 role 接口"   pinned_no_nb_falls_back
+echo "== NetBird-first decisions =="
+t 0 "IP covered → prefer nb_if"     pinned_covered_prefers_nb
+t 0 "IP not covered → fall back to the role interface" pinned_uncovered_falls_back
+t 0 "empty nb_if → fall back to the role interface"   pinned_no_nb_falls_back
 
 echo ""
-echo "== config.sh 缺失 → 明确报错 =="
+echo "== Missing config.sh → explicit error =="
 missing_config_errors() (
   export COEXISTING_CONFIG="$TMP_DIR/config-does-not-exist.sh"
   source "$LIB"
 )
-t 1 "config 路径不存在时 source 失败"  missing_config_errors
+t 1 "sourcing fails when the config path doesn't exist"  missing_config_errors
 
 echo ""
-echo "== NetBird 未安装 → 优雅回落 =="
-t 0 "探测为空/refresh 失败/scope 为空/IP 不命中"  no_netbird_scope_check
-t 0 "决策回落 role 接口"                          no_netbird_falls_back
+echo "== NetBird not installed → graceful fallback =="
+t 0 "empty probe/refresh fails/empty scope/IP not matched"  no_netbird_scope_check
+t 0 "decisions fall back to the role interface"             no_netbird_falls_back
 
 echo ""
-echo "结果: PASS=$PASS FAIL=$FAIL"
+echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

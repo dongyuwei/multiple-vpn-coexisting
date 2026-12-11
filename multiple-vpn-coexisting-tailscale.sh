@@ -1,81 +1,94 @@
 #!/bin/bash
 #
-# multiple-vpn-coexisting-tailscale.sh — 用 Tailscale subnet routes 精准代理 AWS Client VPN endpoint
-#   （multiple-vpn-coexisting-brook.sh 的 Tailscale 版：去掉 brook + sing-box 依赖）
+# multiple-vpn-coexisting-tailscale.sh — proxy the AWS Client VPN endpoint precisely via
+#   Tailscale subnet routes (Tailscale variant of multiple-vpn-coexisting-brook.sh:
+#   drops the brook + sing-box dependencies)
 #
-# 用法: sudo bash ./multiple-vpn-coexisting-tailscale.sh [--proxy-for-aws-vpn]
-#   启动后按 Ctrl+C 退出，会自动清理（含撤掉服务器端本次添加的 advertised routes）
+# Usage: sudo bash ./multiple-vpn-coexisting-tailscale.sh [--proxy-for-aws-vpn]
+#   After startup, press Ctrl+C to exit; cleanup happens automatically (including
+#   withdrawing the advertised routes this run added on the server side)
 #
-# 参数:
-#   --proxy-for-aws-vpn    启用代理模式（家庭网络需要，公司网络不需要）
-#                           默认 false：只做 VPN 共存管理（保护路由修复 + GP DNS 守护）
+# Flags:
+#   --proxy-for-aws-vpn    enable proxy mode (needed on home networks, not on office networks)
+#                          default false: VPN coexistence management only (protected-route
+#                          repair + GP DNS guard)
 #
-# 原理 (Option A: subnet routes):
-#   1. ssh 到新加坡节点远程解析 AWS VPN endpoint 当前 IP（避免本地 DNS 污染）
-#   2. 把这些 IP 的 /32 合并进新加坡节点的 tailscale advertise-routes
-#      （该节点已是 exit node，ip_forward/NAT 已就绪；只追加精准路由，不动其他配置）
-#   3. 路由在 admin 后台批准后，本机 tailscale (accept-routes) 自动安装
-#      /32 路由 -> tailscale 的 utun。本机【不启用 exit node】，所以只有
-#      endpoint 流量走新加坡，GP / 腾讯云 / 默认流量完全不受影响
-#   4. 后台守护：修复保护路由冲突 + GP 内部域名 DNS（与 brook 版相同）
-#   5. 退出时(trap)自动撤掉本次添加的 /32 + 清理保护路由 + /etc/hosts
+# How it works (Option A: subnet routes):
+#   1. ssh to the SG (Singapore) node and resolve the current AWS VPN endpoint IP
+#      remotely (avoids local DNS pollution)
+#   2. Merge the /32s of those IPs into the SG node's tailscale advertise-routes
+#      (that node is already an exit node with ip_forward/NAT in place; only append
+#      the surgical routes, touching nothing else)
+#   3. Once the routes are approved in the admin console, the local tailscale
+#      (accept-routes) installs the /32 routes -> tailscale's utun automatically.
+#      This machine does NOT enable an exit node, so only endpoint traffic goes via
+#      SG; GP / Tencent Cloud / default traffic are completely unaffected
+#   4. Background guards: repair protected-route conflicts + GP internal-domain DNS
+#      (same as the brook variant)
+#   5. On exit (trap), automatically withdraw the /32s added this run + clean up
+#      protected routes + /etc/hosts
 #
-# 前置条件 (仅代理模式需要):
-#   - 本机 tailscale 已登录 (BackendState=Running)，且当前没有启用 exit node
-#   - 当前用户可【免密】ssh 到新加坡节点（BatchMode 不会提示输密码）；
-#     SG_SSH 建议直接用 tailscale IP (100.x.x.x)，这样 GP/腾讯 VPN 抢了
-#     公网路由时，ssh 依然走 tailnet 可达。注意不要用 MagicDNS 名
-#     (xxx.ts.net)：本机已关闭 "Use Tailscale DNS settings"（见 README，
-#     防止 MagicDNS 抢系统 DNS 导致 RDS SERVFAIL），MagicDNS 名解析不了
-#   - 新增的 advertised routes 需要在 admin 后台批准一次：
-#       https://login.tailscale.com/admin/machines → 找到 SG 节点 → Edit route settings
-#     （或在 ACL 里配 autoApprover 自动批准，免每次手动）
-#   - endpoint IP 会变：重跑本脚本即可自动更新服务器端路由
+# Prerequisites (proxy mode only):
+#   - Local tailscale is logged in (BackendState=Running) and no exit node is in use
+#   - The current user can ssh to the SG node WITHOUT a password (BatchMode never
+#     prompts); SG_SSH should be a tailscale IP (100.x.x.x) so ssh still works over
+#     the tailnet even when GP/Tencent VPNs hijack the public routes. Do NOT use a
+#     MagicDNS name (xxx.ts.net): "Use Tailscale DNS settings" is disabled on this
+#     machine (see README — prevents MagicDNS from hijacking system DNS and causing
+#     RDS SERVFAIL), so MagicDNS names don't resolve
+#   - Newly advertised routes must be approved once in the admin console:
+#       https://login.tailscale.com/admin/machines → find the SG node → Edit route settings
+#     (or configure autoApprovers in the ACL to approve automatically)
+#   - Endpoint IPs change over time: just re-run this script to refresh the server-side routes
 #
-# 常见问题:
-#   - Tailscale utun MTU 1280，AWS VPN 走它属于套娃封装；若 VPN 连上后卡顿，
-#     可在 AWS OpenVPN 配置里加 mssfix（或换 TCP 443 的 profile）
-#   - 本脚本与 multiple-vpn-coexisting-brook.sh (brook 版) 互斥，不能同时跑（脚本会检查）
+# Known caveats:
+#   - The Tailscale utun has MTU 1280; the AWS VPN riding on it is tunnel-in-tunnel
+#     encapsulation. If the VPN lags once connected, add mssfix to the AWS OpenVPN
+#     config (or switch to a TCP 443 profile)
+#   - This script is mutually exclusive with multiple-vpn-coexisting-brook.sh (the brook
+#     variant); they must not run at the same time (the script checks)
 #
 
 set -euo pipefail
 
-# 切到脚本所在目录，保证相对路径在任意目录下运行都有效
+# cd to the script's own directory so relative paths always work
 cd "$(dirname "$0")"
 
-# ===== 代理方案配置 =====
-# VPN_BASE（AWS endpoint）和 SG_SSH（SG 节点 ssh 目标）在 config.sh
-# （共享库 source 时自动加载，已 gitignore；可用环境变量覆盖）
+# ===== Proxy scheme configuration =====
+# VPN_BASE (AWS endpoint) and SG_SSH (SG node ssh target) live in config.sh
+# (auto-loaded when the shared library is sourced; gitignored; env overrides supported)
 
-# 退出时是否撤掉服务器上本次添加的 /32 路由（1=撤掉, 0=保留；保留时下次启动会先撤旧再加新）
+# Whether to withdraw the /32 routes this run added on the server (1=withdraw, 0=keep;
+# when kept, the next startup still withdraws the old ones before adding new ones)
 CLEANUP_SERVER_ROUTES="${CLEANUP_SERVER_ROUTES:-1}"
 
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new)
 
-# ===== source 共享库（STATE_DIR 必须在 source 前设置） =====
+# ===== Source the shared library (STATE_DIR must be set before sourcing) =====
 STATE_DIR="/tmp/aws-vpn-proxy-tailscale"
 source ./vpn-coexisting-shared.sh
 
-# ===== 代理方案 state 文件 =====
-ADVERTISED_FILE="$STATE_DIR/advertised_routes"   # 本次添加到服务器的 /32 列表（空格分隔）
+# ===== Proxy scheme state files =====
+ADVERTISED_FILE="$STATE_DIR/advertised_routes"   # the /32s added on the server this run (space-separated)
 
-# brook 版的运行锁（互斥检查用）
+# The brook variant's run lock (for the mutual-exclusion check)
 BROOK_LOCK_DIR="/tmp/aws-vpn-proxy/run.lock"
 
-# ===== 解析参数 =====
+# ===== Parse arguments =====
 parse_coexisting_args "$@"
 
-# ===== 检查 root =====
+# ===== Check root =====
 if [ "$(id -u)" -ne 0 ]; then
-  err "需要 root 权限（改路由 / /etc/hosts）。请用: sudo bash $0"
+  err "Root privileges required (to change routes / /etc/hosts). Use: sudo bash $0"
   exit 1
 fi
 
-# ===== 初始化 =====
+# ===== Initialization =====
 init_coexisting
 
-# ===== ssh 包装：以真实用户身份 ssh（复用其 ~/.ssh/config、私钥与 agent）=====
-# 脚本以 sudo 运行，直接 ssh 会用 root 的 /var/root/.ssh，用户的免密配置全落空
+# ===== ssh wrapper: run ssh as the real user (reusing their ~/.ssh/config, keys, and agent) =====
+# The script runs under sudo; a plain ssh would use root's /var/root/.ssh and all of
+# the user's passwordless-ssh setup would be lost
 REAL_USER="${SUDO_USER:-}"
 REAL_HOME=""
 [ -n "$REAL_USER" ] && REAL_HOME=$(eval echo "~${REAL_USER}")
@@ -89,9 +102,11 @@ sg_ssh() {
   fi
 }
 
-# 设置服务器端 advertised routes（完整列表，调用方负责合并）
-# 优先 tailscale set（只改这一项）；老版本没有 set 则退回 tailscale up
-# （现代 tailscale up 只应用显式给出的 flag，不会影响 exit-node 等其他配置）
+# Set the server-side advertised routes (full list; caller handles merging)
+# Prefer tailscale set (changes only this one setting); fall back to tailscale up when
+# set is unavailable on older versions
+# (modern tailscale up only applies explicitly given flags, leaving exit-node and other
+# settings untouched)
 sg_set_routes() {
   local routes_csv="$1"
   if [ -n "$routes_csv" ]; then
@@ -100,7 +115,8 @@ sg_set_routes() {
   sg_ssh "tailscale up --advertise-routes='${routes_csv}'" >/dev/null 2>&1
 }
 
-# Tailscale 接口：找 inet 地址落在 CGNAT 段 100.64.0.0/10 (100.64.x~100.127.x) 的 utun
+# Tailscale interface: the utun whose inet address falls in the CGNAT range
+# 100.64.0.0/10 (100.64.x through 100.127.x)
 detect_tailscale_if() {
   local i ip
   for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
@@ -112,9 +128,11 @@ detect_tailscale_if() {
   return 0
 }
 
-# 从服务器撤掉 ADVERTISED_FILE 里记录的 /32（步骤 0 清残留 + cleanup 共用）
-# 只撤"本脚本上次加的"，服务器上原有的其他 advertised routes（含 exit node）一律保留。
-# 全程 1 次 ssh：读 prefs → 算差集 → 写回，都在远端一个会话里完成
+# Withdraw the /32s recorded in ADVERTISED_FILE from the server (shared by step 0's
+# stale-state cleanup and cleanup())
+# Only withdraws "what this script added last time"; all other advertised routes on the
+# server (including the exit node) are always preserved.
+# Exactly 1 ssh session: read prefs → compute the diff → write back, all in one remote session
 withdraw_server_routes() {
   [ -f "$ADVERTISED_FILE" ] || return 0
   local ours
@@ -126,14 +144,15 @@ OURS=" $1 "
 CUR=$(tailscale debug prefs 2>/dev/null \
   | python3 -c 'import sys,json;print(" ".join(json.load(sys.stdin).get("AdvertiseRoutes") or []))' 2>/dev/null)
 if [ -z "$CUR" ]; then
-  # 服务器无 python3 的兜底：prefs 里只有 AdvertiseRoutes 是 CIDR 列表，直接粗暴提取
+  # Fallback when the server has no python3: only AdvertiseRoutes in prefs is a CIDR
+  # list, so extract it crudely
   CUR=$(tailscale debug prefs 2>/dev/null | grep -oE '"[0-9a-fA-F:.]+/[0-9]{1,3}"' | tr -d '"' | tr '\n' ' ')
 fi
 KEPT=""
 for r in $CUR; do
   case "$OURS" in
-    *" $r "*) ;;                    # 本次脚本加的，撤掉
-    *) KEPT="$KEPT,$r" ;;           # 其余一律保留
+    *" $r "*) ;;                    # added by this script; withdraw it
+    *) KEPT="$KEPT,$r" ;;           # keep everything else
   esac
 done
 KEPT="${KEPT#,}"
@@ -143,116 +162,123 @@ fi
 tailscale up --advertise-routes="$KEPT"
 REMOTE_EOF
   then
-    ok "已撤掉服务器路由: $ours"
+    ok "Withdrew server routes: $ours"
   else
-    warn "撤掉服务器路由失败，请手动: ssh $SG_SSH 'tailscale up --advertise-routes=<去掉 $ours 后的列表>'"
+    warn "Failed to withdraw server routes; do it manually: ssh $SG_SSH 'tailscale up --advertise-routes=<list with $ours removed>'"
     return 1
   fi
 }
 
-# ===== 依赖检查 =====
+# ===== Dependency checks =====
 if $PROXY_FOR_AWS_VPN; then
-  # tailscale CLI（GUI 版可能不在 root 的 PATH 里，找一下 App 里的）
+  # tailscale CLI (the GUI version may not be on root's PATH; look inside the app)
   TS_BIN=$(command -v tailscale 2>/dev/null || true)
   if [ -z "$TS_BIN" ] && [ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]; then
     TS_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
   fi
-  [ -n "$TS_BIN" ] || { err "找不到 tailscale CLI（brew 版或 /Applications/Tailscale.app）"; exit 1; }
-  command -v python3 >/dev/null 2>&1 || { err "找不到 python3（解析 tailscale JSON 需要）"; exit 1; }
+  [ -n "$TS_BIN" ] || { err "tailscale CLI not found (brew version or /Applications/Tailscale.app)"; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { err "python3 not found (needed to parse tailscale JSON)"; exit 1; }
 
-  # tailscale 已登录
+  # tailscale is logged in
   BS=$("$TS_BIN" status --json 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null || true)
-  [ "$BS" = "Running" ] || { err "tailscale 未连接 (BackendState=${BS:-未知})。请先登录 tailscale。"; exit 1; }
-  ok "tailscale 状态: Running"
+  [ "$BS" = "Running" ] || { err "tailscale is not connected (BackendState=${BS:-unknown}). Log in to tailscale first."; exit 1; }
+  ok "tailscale status: Running"
 
-  # 本机 prefs：确保 accept-routes 开启；若启用了 exit node 则警告（会让所有流量走 SG，与其他 VPN 冲突）
+  # Local prefs: make sure accept-routes is on; warn if an exit node is enabled
+  # (it would send ALL traffic via SG, conflicting with the other VPNs)
   TS_PREFS=$("$TS_BIN" debug prefs 2>/dev/null || true)
   if [ -n "$TS_PREFS" ]; then
     ROUTE_ALL=$(printf '%s' "$TS_PREFS" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("RouteAll", False))' 2>/dev/null || echo unknown)
     EXIT_NODE=$(printf '%s' "$TS_PREFS" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d.get("ExitNodeID") or d.get("ExitNodeIP") or "")' 2>/dev/null || true)
     if [ -n "$EXIT_NODE" ]; then
-      warn "本机当前启用了 exit node，所有流量都会走它，与 GP/腾讯 VPN 冲突！"
-      warn "建议执行: $TS_BIN set --exit-node= （本方案只需要 subnet routes）"
+      warn "An exit node is currently enabled on this machine; ALL traffic would go through it and conflict with GP/Tencent VPNs!"
+      warn "Suggested fix: $TS_BIN set --exit-node= (this scheme only needs subnet routes)"
     fi
     if [ "$ROUTE_ALL" != "True" ]; then
-      log "开启 accept-routes (接受 subnet routes)..."
-      "$TS_BIN" set --accept-routes=true && ok "accept-routes 已开启" || warn "开启失败，请手动: $TS_BIN set --accept-routes=true"
+      log "Enabling accept-routes (accept subnet routes)..."
+      "$TS_BIN" set --accept-routes=true && ok "accept-routes enabled" || warn "Failed to enable; do it manually: $TS_BIN set --accept-routes=true"
     fi
   fi
 
-  # ssh 免密连通性（BatchMode 失败即返回，不会卡在密码提示）
+  # Passwordless ssh connectivity (BatchMode fails fast; never hangs on a password prompt)
   if ! sg_ssh true 2>/dev/null; then
-    err "无法免密 ssh 到新加坡节点: $SG_SSH
-  请确认:
-  1. SG_SSH 配置正确（当前: $SG_SSH；可改 config.sh 或用 SG_SSH=user@100.x.x.x 覆盖）
-  2. 用户 ${REAL_USER:-root} 已配置对该节点的免密登录（ssh key）
-  3. 建议用 tailscale IP（不要用 MagicDNS 名——本机 Tailscale DNS 已关，解析不了）"
+    err "Cannot passwordless-ssh to the SG node: $SG_SSH
+  Please verify:
+  1. SG_SSH is configured correctly (currently: $SG_SSH; edit config.sh or override with SG_SSH=user@100.x.x.x)
+  2. User ${REAL_USER:-root} has passwordless (ssh key) login to that node
+  3. Prefer the tailscale IP (not a MagicDNS name — Tailscale DNS is disabled on this machine, so it won't resolve)"
     exit 1
   fi
-  ok "ssh $SG_SSH 可达"
+  ok "ssh $SG_SSH reachable"
 fi
 
-# ===== 与 brook 版互斥（同时跑会互相抢保护路由和 /etc/hosts） =====
+# ===== Mutual exclusion with the brook variant (running both would fight over protected
+# routes and /etc/hosts) =====
 if [ -f "$BROOK_LOCK_DIR/pid" ]; then
   BP=$(cat "$BROOK_LOCK_DIR/pid" 2>/dev/null || true)
   if [ -n "$BP" ] && kill -0 "$BP" 2>/dev/null; then
-    err "multiple-vpn-coexisting-brook.sh (brook 版) 正在运行 (PID $BP)，请先停止它（两个方案互斥）。"
+    err "multiple-vpn-coexisting-brook.sh (brook variant) is running (PID $BP); stop it first (the two schemes are mutually exclusive)."
     exit 1
   fi
 fi
-ok "环境检查通过"
+ok "Environment checks passed"
 
-# ===== 运行锁 =====
+# ===== Run lock =====
 acquire_coexisting_lock
 
-# ===== 清理函数 =====
+# ===== Cleanup function =====
 cleanup() {
-  set +e  # 清理必须完整跑完（尤其要释放运行锁），任何单步失败都不中断
-  log "开始清理..."
+  set +e  # cleanup must run to completion (especially releasing the run lock); no single failure may abort it
+  log "Starting cleanup..."
 
-  # ---- 代理特定清理 ----
-  # 撤掉服务器端本次添加的 advertised routes（tailscaled 会自动移除本机对应 OS 路由）
+  # ---- Proxy-specific cleanup ----
+  # Withdraw the advertised routes this run added on the server (tailscaled removes the
+  # corresponding local OS routes automatically)
   if [ "$CLEANUP_SERVER_ROUTES" = "1" ]; then
     withdraw_server_routes || true
   else
-    log "CLEANUP_SERVER_ROUTES=0，保留服务器端路由"
+    log "CLEANUP_SERVER_ROUTES=0; keeping server-side routes"
   fi
 
-  # ---- 通用清理 ----
+  # ---- Generic cleanup ----
   coexisting_cleanup
 
-  ok "清理完成。再见 👋"
+  ok "Cleanup done. Bye 👋"
 }
-# EXIT 统一做清理；INT/TERM 只负责退出（exit 会触发 EXIT trap），避免 cleanup 跑两遍
+# EXIT does all the cleanup; INT/TERM only exit (exit fires the EXIT trap), so cleanup never runs twice
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# ===== 步骤 0: 清理上次残留状态（幂等） =====
-log "步骤 0: 清理上次残留状态..."
-# 通用清理：残留守护进程 + /etc/hosts + 保护路由
+# ===== Step 0: clean up state left over from the last run (idempotent) =====
+log "Step 0: Cleaning up state from the previous run..."
+# Generic cleanup: stale daemons + /etc/hosts + protected routes
 coexisting_step0_cleanup
-# 代理特定：上次异常退出（kill -9 等）可能没来得及撤服务器路由，先撤旧再加新
-withdraw_server_routes || warn "清理服务器残留路由失败（可能 ssh 不通），继续..."
+# Proxy-specific: an abnormal exit (kill -9 etc.) may have left server routes in place;
+# withdraw the old ones before adding new ones
+withdraw_server_routes || warn "Failed to clean up stale server routes (ssh may be down); continuing..."
 
 # ========================================================================
-# 代理模式：Tailscale subnet routes
+# Proxy mode: Tailscale subnet routes
 # ========================================================================
 if $PROXY_FOR_AWS_VPN; then
 
-  # ===== 步骤 1: 在新加坡节点远程解析 endpoint IP（一次 ssh 批量解析） =====
-  # AWS clientvpn endpoint 支持通配符前缀解析，用随机前缀绕过缓存、收集多个 IP。
-  # 本地生成 10 个随机域名，一次 ssh 全带过去，远程循环解析（dig，无 dig 用
-  # dns.google DoH 兜底），凑够 3 个不同 IP 提前结束——全程只有 1 次 ssh 登录。
-  log "步骤 1: 通过 ssh 在新加坡节点远程解析 endpoint IP（单次连接批量解析）..."
+  # ===== Step 1: resolve endpoint IPs remotely on the SG node (batch resolve in one ssh) =====
+  # The AWS clientvpn endpoint supports wildcard prefix resolution; random prefixes
+  # bypass caches and collect multiple IPs.
+  # Generate 10 random hostnames locally, carry them all over in a single ssh, resolve
+  # in a remote loop (dig; dns.google DoH as fallback without dig), and stop early once
+  # 3 distinct IPs are collected — exactly 1 ssh login in total.
+  log "Step 1: Resolving endpoint IPs remotely on the SG node via ssh (batch resolve in a single connection)..."
   HOSTS=""
   for i in $(seq 1 10); do
     PREFIX=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
     HOSTS="$HOSTS ${PREFIX}.${VPN_BASE}"
   done
 
-  # 注意：heredoc 不能放在 $( ) 里（macOS bash 3.2 会扫描 heredoc 内容里的括号，
-  # case 的 *) 会被误认为 $( ) 结束），所以输出重定向到临时文件再读
+  # Note: the heredoc must not sit inside $( ) (macOS bash 3.2 scans heredoc content for
+  # parentheses and would mistake the case pattern's *) for the end of $( )), so output
+  # is redirected to a temp file and read back
   RESOLVED_FILE="$STATE_DIR/resolved_ips"
   if ! sg_ssh bash -s -- $HOSTS > "$RESOLVED_FILE" <<'REMOTE_EOF'
 IPS=""
@@ -264,17 +290,18 @@ for H in "$@"; do
   fi
   if [ -n "$IP" ]; then
     case " $IPS " in
-      *" $IP "*) ;;                  # 已收集过，跳过
+      *" $IP "*) ;;                  # already collected; skip
       *) IPS="$IPS $IP" ;;
     esac
     [ "$(echo $IPS | wc -w)" -ge 3 ] && break
   fi
 done
-# || true：一个都没解析到时 grep 返回 1，不能让远端非零退出（否则本地误判为 ssh 失败）
+# || true: when nothing resolves, grep returns 1; a non-zero remote exit must not leak
+# out (the local side would misread it as an ssh failure)
 echo $IPS | tr ' ' '\n' | grep -v '^$' || true
 REMOTE_EOF
   then
-    err "ssh 到新加坡节点失败（$SG_SSH）。请检查免密登录 / tailscale 连通性。"
+    err "ssh to the SG node failed ($SG_SSH). Check passwordless login / tailscale connectivity."
     exit 1
   fi
 
@@ -282,28 +309,30 @@ REMOTE_EOF
   IP_COUNT=$(echo "$UNIQUE_IPS" | wc -l | tr -d ' ')
 
   if [ "$IP_COUNT" -eq 0 ]; then
-    err "无法在新加坡节点解析 endpoint IP。请检查该节点的 DNS/外网。"
+    err "Failed to resolve endpoint IPs on the SG node. Check that node's DNS / internet access."
     exit 1
   fi
 
-  ok "解析到 $IP_COUNT 个 endpoint IP:"
+  ok "Resolved $IP_COUNT endpoint IP(s):"
   for ip in $UNIQUE_IPS; do echo "   - $ip"; done
 
-  # 本次要 advertise 的 /32 列表（空格分隔）
+  # The /32 list to advertise this run (space-separated)
   NEED_ROUTES=$(for ip in $UNIQUE_IPS; do printf '%s/32 ' "$ip"; done | sed 's/ $//')
 
-  # ===== 步骤 2: 更新新加坡节点 advertise-routes（合并，不动已有路由） =====
-  log "步骤 2: 更新新加坡节点 advertise-routes..."
+  # ===== Step 2: update the SG node's advertise-routes (merge; existing routes untouched) =====
+  log "Step 2: Updating the SG node's advertise-routes..."
   SG_PREFS=$(sg_ssh 'tailscale debug prefs' 2>/dev/null || true)
   if [ -z "$SG_PREFS" ]; then
-    err "读取服务器 tailscale prefs 失败（服务器上 tailscale 正常吗？）。已中止，未改动任何路由。"
+    err "Failed to read server tailscale prefs (is tailscale OK on that server?). Aborted; no routes were changed."
     exit 1
   fi
   CUR_ROUTES=$(printf '%s' "$SG_PREFS" | python3 -c 'import sys,json;print(",".join(json.load(sys.stdin).get("AdvertiseRoutes") or []))' 2>/dev/null || true)
   PREV_ROUTES=""
   [ -f "$ADVERTISED_FILE" ] && PREV_ROUTES=$(cat "$ADVERTISED_FILE" 2>/dev/null || true)
 
-  # 合并：服务器当前列表 - 本脚本上次加的 + 本次新解析的（保留既有顺序，避免误删别人/其他用途的路由）
+  # Merge: (server's current list − what this script added last time) + newly resolved
+  # IPs (existing order preserved, so routes owned by others/other purposes are never
+  # removed by mistake)
   MERGED=$(CUR="$CUR_ROUTES" PREV="$PREV_ROUTES" NEW="$UNIQUE_IPS" python3 -c '
 import os
 cur = [x for x in os.environ.get("CUR", "").replace(",", " ").split() if x]
@@ -315,20 +344,21 @@ print(",".join(kept + add))
 ')
 
   if ! sg_set_routes "$MERGED"; then
-    err "更新服务器 advertise-routes 失败（ssh/tailscale 问题）。已中止。"
+    err "Failed to update server advertise-routes (ssh/tailscale problem). Aborted."
     exit 1
   fi
   echo "$NEED_ROUTES" > "$ADVERTISED_FILE"
-  ok "服务器 advertised routes 已更新: ${MERGED:-（空）}"
+  ok "Server advertised routes updated: ${MERGED:-(empty)}"
 
-  # ===== 步骤 3: 等待路由在本机生效 =====
-  log "步骤 3: 等待路由在本机生效（最长 90 秒）..."
-  log "  若一直卡住：请到 admin 后台批准新加坡节点的新 /32 路由:"
-  log "  https://login.tailscale.com/admin/machines → 节点 → Edit route settings"
+  # ===== Step 3: wait for the routes to take effect locally =====
+  log "Step 3: Waiting for routes to take effect locally (up to 90 seconds)..."
+  log "  If it stalls forever: approve the SG node's new /32 routes in the admin console:"
+  log "  https://login.tailscale.com/admin/machines → node → Edit route settings"
   TS_IF=""
   DEADLINE=$((SECONDS + 90))
   while [ $SECONDS -lt $DEADLINE ]; do
-    # 控制平面视角：任一 peer 的 PrimaryRoutes（=已批准生效的路由）是否已覆盖本次全部 /32
+    # Control-plane view: does any peer's PrimaryRoutes (= approved, active routes)
+    # already cover every /32 from this run?
     MISSING=$("$TS_BIN" status --json 2>/dev/null | NEED="$NEED_ROUTES" python3 -c '
 import sys, json, os
 need = set(os.environ["NEED"].split())
@@ -340,7 +370,7 @@ for p in (d.get("Peer") or {}).values():
 print(" ".join(sorted(need - have)))
 ' 2>/dev/null || echo "$NEED_ROUTES")
     if [ -z "$MISSING" ]; then
-      # 系统视角：OS 路由表确实已指向 tailscale 的 utun
+      # OS view: the kernel routing table really points at tailscale's utun now
       TS_IF=$(detect_tailscale_if || true)
       if [ -n "$TS_IF" ]; then
         FIRST_IP=$(echo "$UNIQUE_IPS" | head -1)
@@ -352,21 +382,23 @@ print(" ".join(sorted(need - have)))
   done
 
   if [ $SECONDS -ge $DEADLINE ]; then
-    err "路由未生效。请检查:
-  1. admin 后台是否批准了新加坡节点的 /32 路由（见上面链接；配 autoApprover 可免手动）
-  2. 本机 accept-routes 是否开启（脚本已尝试自动开启: $TS_BIN set --accept-routes=true）
-  3. $TS_BIN status --json 中新加坡节点的 PrimaryRoutes 是否包含本次 /32"
+    err "Routes did not take effect. Check:
+  1. Whether the SG node's /32 routes were approved in the admin console (link above; configure autoApprover to skip manual approval)
+  2. Whether accept-routes is on locally (the script tried to enable it: $TS_BIN set --accept-routes=true)
+  3. Whether $TS_BIN status --json shows the SG node's PrimaryRoutes containing this run's /32s"
     exit 1
   fi
-  ok "路由已生效: endpoint IP -> $TS_IF (tailscale)"
+  ok "Routes are in effect: endpoint IP -> $TS_IF (tailscale)"
 
-  # ===== 步骤 4: 验证 endpoint 连通性（优先 UDP 探测 OpenVPN 握手） =====
-  # AWS Client VPN 默认走 UDP 443。UDP 无连接，nc -uz 空包探测结果无意义；
-  # 正确手法：构造 OpenVPN 首包 P_CONTROL_HARD_RESET_CLIENT_V2 发过去，
-  # 服务器存活会回 P_CONTROL_HARD_RESET_SERVER（opcode 8/2）。
-  # 注意：若 endpoint 开了 tls-crypt，非法包会被静默丢弃 → 超时，此时探测
-  # 无法下结论（不报错，以 VPN Client 实际连接为准）。
-  log "步骤 4: 验证 endpoint 连通性（UDP OpenVPN 握手探测，经 tailscale -> 新加坡）..."
+  # ===== Step 4: verify endpoint reachability (UDP OpenVPN handshake probe first) =====
+  # AWS Client VPN uses UDP 443 by default. UDP is connectionless, so an empty-packet
+  # nc -uz probe proves nothing;
+  # the right approach: craft the OpenVPN first packet P_CONTROL_HARD_RESET_CLIENT_V2
+  # and send it; a live server replies with P_CONTROL_HARD_RESET_SERVER (opcode 8/2).
+  # Note: if the endpoint uses tls-crypt, invalid packets are silently dropped →
+  # timeout; in that case the probe is inconclusive (not an error; defer to the actual
+  # VPN Client connection).
+  log "Step 4: Verifying endpoint reachability (UDP OpenVPN handshake probe via tailscale -> SG)..."
   sleep 1
   for ip in $UNIQUE_IPS; do
     UDP_MSG=""
@@ -374,7 +406,7 @@ print(" ".join(sorted(need - have)))
 import socket, sys, os
 ip = os.environ["PROBE_IP"]
 # P_CONTROL_HARD_RESET_CLIENT_V2: opcode 7 << 3 | key_id 0 = 0x38
-# 结构: opcode(1) + session_id(8) + ack数组长度(1)=0 + packet_id(4)=0
+# Layout: opcode(1) + session_id(8) + ack array length(1)=0 + packet_id(4)=0
 pkt = bytes([0x38]) + os.urandom(8) + b"\x00" + b"\x00\x00\x00\x00"
 refused = False
 for _ in range(3):
@@ -386,95 +418,95 @@ for _ in range(3):
         data = s.recv(2048)
         op = (data[0] >> 3) if data else -1
         if op in (2, 8):  # P_CONTROL_HARD_RESET_SERVER_V1 / V2
-            print("HARD_RESET_SERVER 响应")
+            print("HARD_RESET_SERVER response")
             sys.exit(0)
-        print("非预期 opcode %d" % op)
+        print("unexpected opcode %d" % op)
         sys.exit(1)
     except ConnectionRefusedError:
-        refused = True  # ICMP port unreachable：主机到了但 UDP 端口没开
+        refused = True  # ICMP port unreachable: host reachable but the UDP port is closed
     except (socket.timeout, TimeoutError):
         pass
     except OSError as e:
-        print("网络错误: %s" % e)
+        print("network error: %s" % e)
         sys.exit(4)
     finally:
         s.close()
 sys.exit(2 if refused else 3)
 PYEOF
 ); then
-      ok "  $ip:443 UDP OpenVPN 可达 ✅ ($UDP_MSG)"
+      ok "  $ip:443 UDP OpenVPN reachable ✅ ($UDP_MSG)"
     else
       RC=$?
       case $RC in
-        2) warn "  $ip:443 UDP 被明确拒绝（ICMP unreachable）——端口未开放，VPN 可能连不上" ;;
-        *) log "  $ip:443 UDP 探测无响应（可能 tls-crypt 静默丢弃，无法确认；以 VPN Client 实际连接为准）" ;;
+        2) warn "  $ip:443 UDP explicitly refused (ICMP unreachable) — port closed; the VPN may not connect" ;;
+        *) log "  $ip:443 UDP probe got no response (possibly tls-crypt silently dropping; inconclusive — defer to the actual VPN Client connection)" ;;
       esac
-      # TCP 兜底参考：仅当 profile 是 TCP 时才有意义
+      # TCP fallback for reference: only meaningful when the profile is TCP
       if nc -z -w 3 "$ip" 443 2>/dev/null; then
-        ok "  $ip:443 TCP 可达 ✅"
+        ok "  $ip:443 TCP reachable ✅"
       fi
     fi
   done
 
-fi  # ---- 结束代理模式 ----
+fi  # ---- end proxy mode ----
 
 # ========================================================================
-# VPN 共存：保护路由修复 + GP 内部域名 DNS 守护（始终运行）
+# VPN coexistence: protected-route repair + GP internal-domain DNS guard (always running)
 # ========================================================================
 
-# 启动路由守护进程（修复保护路由冲突）
-log "步骤 5: 启动路由守护进程（监控保护路由冲突，自动探测接口）..."
+# Start the route guard daemon (repairs protected-route conflicts)
+log "Step 5: Starting the route guard daemon (monitors protected-route conflicts, auto-detects interfaces)..."
 start_route_guard
 
-# 立即尝试修复一次保护路由
-log "步骤 6: 立即修复一次保护路由（只输出实际修复的条目）..."
+# Repair the protected routes once right away
+log "Step 6: Repairing protected routes once (prints only what was actually repaired)..."
 fix_protected_routes_once
-log "（无输出 = 路由已正确或接口未就绪；未就绪的条目，守护进程会在 VPN 连上后自动修复）"
+log "(no output = routes already correct or interfaces not ready; the guard will repair those automatically once the VPN is up)"
 
-# 启动 DNS 守护进程（GP 内部域名解析）
-log "步骤 7: 启动 DNS 守护进程（GP 内部域名解析）..."
+# Start the DNS guard daemon (GP internal-domain resolution)
+log "Step 7: Starting the DNS guard daemon (GP internal-domain resolution)..."
 start_dns_guard
 
-# ===== 状态展示 =====
+# ===== Status display =====
 echo ""
 if $PROXY_FOR_AWS_VPN; then
   echo -e "${GREEN}========================================${NC}"
-  echo -e "${GREEN}  AWS VPN 代理已就绪！(Tailscale 方案)${NC}"
+  echo -e "${GREEN}  AWS VPN proxy is ready! (Tailscale scheme)${NC}"
   echo -e "${GREEN}========================================${NC}"
 else
   echo -e "${GREEN}========================================${NC}"
-  echo -e "${GREEN}  VPN 共存管理已就绪！${NC}"
+  echo -e "${GREEN}  VPN coexistence management is ready!${NC}"
   echo -e "${GREEN}========================================${NC}"
   echo ""
-  echo -e "  代理模式: ${YELLOW}关闭${NC}（公司网络，无需代理 AWS VPN）"
-  echo -e "  如需启用代理: sudo bash $0 --proxy-for-aws-vpn"
+  echo -e "  Proxy mode: ${YELLOW}off${NC} (office network; no need to proxy the AWS VPN)"
+  echo -e "  To enable the proxy: sudo bash $0 --proxy-for-aws-vpn"
 fi
 
 echo ""
 if $PROXY_FOR_AWS_VPN; then
-  echo "现在请打开 AWS VPN Client 连接。"
+  echo "Now open the AWS VPN Client and connect."
   echo ""
-  echo "流量路径: endpoint IP -> ${TS_IF:-tailscale utun} -> 新加坡节点 ($SG_SSH) -> 公网"
-  echo "（本机未启用 exit node，其他流量/GP/腾讯云不受影响）"
+  echo "Traffic path: endpoint IP -> ${TS_IF:-tailscale utun} -> SG node ($SG_SSH) -> internet"
+  echo "(no exit node enabled locally; other traffic / GP / Tencent Cloud are unaffected)"
   echo ""
-  echo "  Tailscale : ${TS_IF:-（未找到）}"
+  echo "  Tailscale : ${TS_IF:-(not found)}"
 fi
 
 show_coexisting_status
 
 if $PROXY_FOR_AWS_VPN; then
   echo ""
-  echo "代理端点 IP（服务器 advertised /32）:"
+  echo "Proxied endpoint IPs (server-advertised /32s):"
   for ip in $UNIQUE_IPS; do echo "  - $ip"; done
 fi
 RG_PID=$(cat "$ROUTE_GUARD_PID_FILE" 2>/dev/null || echo ?)
 DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)
 echo ""
-echo "路由守护 PID: $RG_PID (日志: $STATE_DIR/route_guard.log)"
-echo "DNS 守护 PID: $DG_PID (日志: $STATE_DIR/dns_guard.log)"
-echo "按 Ctrl+C 退出，会自动撤掉服务器 /32 路由 + 清理保护路由 + /etc/hosts。"
+echo "Route guard PID: $RG_PID (log: $STATE_DIR/route_guard.log)"
+echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
+echo "Press Ctrl+C to exit; the server /32 routes are withdrawn and protected routes + /etc/hosts cleaned up automatically."
 echo ""
 
-# 持续运行（Ctrl+C 触发 INT trap -> exit -> EXIT trap 统一清理）
-log "运行中... (Ctrl+C 退出)"
+# Keep running (Ctrl+C fires the INT trap -> exit -> EXIT trap does the unified cleanup)
+log "Running... (Ctrl+C to exit)"
 while true; do sleep 86400; done
