@@ -2,7 +2,8 @@
 
 Run multiple VPN clients side by side on macOS without them hijacking each other's
 traffic, and reach a blocked AWS Client VPN (SSO login) from mainland China — by
-proxying only the endpoint traffic and leaving everything else untouched.
+giving the AWS VPN a dedicated channel through the GFW while everything else stays
+untouched.
 
 ---
 
@@ -29,16 +30,19 @@ The AWS Client VPN endpoint (`cvpn-endpoint-*.amazonaws.com`, UDP 443) cannot be
 reached directly from mainland China, so the client's SSO login fails. A global proxy
 would get through but hijacks all traffic, breaking coding agents, DNS, and other VPNs.
 
-This project proxies **only the endpoint's traffic** through an outer channel — all
-other traffic stays direct, with zero interference:
+This project makes exactly one steering change: `/32` routes for the endpoint's public
+IPs, sending the AWS VPN tunnel's own packets through an outer channel — everything
+outside the tunnel stays direct, with zero interference:
 
 - **brook variant** — sing-box TUN + brook socks5 UDP relay → your VPS
 - **Tailscale variant** — Tailscale subnet routes → an SG (Singapore) node; no extra
   client-side dependencies
 
-The key insight (tunnel-in-tunnel): business traffic such as RDS rides the AWS VPN's
-own tunnel and never enters the proxy; only the OpenVPN outer packets (endpoint public
-IP, UDP 443) do. See [README-brook.md](README-brook.md) for the full walkthrough.
+The key insight (tunnel-in-tunnel): those endpoint packets *are* the OpenVPN
+encapsulation that carries the whole AWS VPN tunnel — so RDS and intranet traffic does
+transit the VPS, but only as encrypted tunnel payload the proxy relays blindly, never
+as standalone traffic it can see or steer. See [README-brook.md](README-brook.md) for
+the full walkthrough.
 
 ## Quick start
 
@@ -85,8 +89,9 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 
 ## 中文说明
 
-在 macOS 上让多个 VPN 客户端同时在线、互不劫持流量，并在中国大陆直连被墙的 AWS
-Client VPN（SSO 登录）——只代理 endpoint 流量，其余一切保持直连、零干扰。
+在 macOS 上让多个 VPN 客户端同时在线、互不劫持流量，并在中国大陆连上被墙的 AWS
+Client VPN（SSO 登录）——为 AWS VPN 单独开辟一条穿过 GFW 的专用通道，其余一切不受
+影响。
 
 ---
 
@@ -112,13 +117,15 @@ AWS Client VPN 的 endpoint（`cvpn-endpoint-*.amazonaws.com`，UDP 443）在中
 直连，客户端的 SSO 登录因此失败。全局代理虽然能通，但会劫持全部流量，弄断 coding
 agent、DNS 和其他 VPN。
 
-本项目**只代理 endpoint 的流量**，经由一条外层通道——其余流量全部直连，零干扰：
+本项目只做一处导流：把**发往 endpoint 公网 IP 的包**（也就是 AWS VPN 隧道自己的
+OpenVPN 外层包）送进一条外层通道；隧道之外的一切照常直连，零干扰：
 
 - **brook 方案** —— sing-box TUN + brook socks5 UDP relay → 自有 VPS
 - **Tailscale 方案** —— Tailscale subnet routes → 新加坡（SG）节点；Mac 端零新增依赖
 
-核心洞察（隧道套娃）：RDS 等业务流量走 AWS VPN 自己的隧道，从不进入代理；只有
-OpenVPN 的外层包（endpoint 公网 IP，UDP 443）会进入。完整原理见
+核心洞察（隧道套娃）：这些 endpoint 包正是承载整条 AWS VPN 隧道的 OpenVPN 封装——
+所以 RDS / 内网流量确实也会经过 VPS，但只是作为代理盲目转发的加密隧道载荷，代理
+既看不到、也不会把它当独立流量处理。完整原理见
 [README-brook.md](README-brook.md)。
 
 ## 快速上手

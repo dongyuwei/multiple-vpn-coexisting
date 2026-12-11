@@ -1,6 +1,6 @@
 # AWS VPN Proxy & Multi-VPN Coexistence
 
-Created by GLM5.2, reviewed/refactored by Kimi K3
+Created by GLM5.2, reviewed/refactored by Kimi K3 and GLM5.3
 
 ## The Problem
 
@@ -22,9 +22,11 @@ means facing two core obstacles:
 
 ## The Solution
 
-**sing-box surgical TUN + brook socks5 UDP relay + route guard**: only the AWS VPN
-endpoint's traffic is proxied; everything else goes direct, with zero interference — and
-subnet conflicts between multiple VPNs are repaired automatically.
+**sing-box surgical TUN + brook socks5 UDP relay + route guard**: only the packets
+addressed to the AWS VPN endpoint are steered into the proxy channel (they carry the
+whole AWS VPN tunnel — see the tunnel-in-tunnel model below); everything outside the
+tunnel goes direct with zero interference — and subnet conflicts between multiple VPNs
+are repaired automatically.
 
 ### Architecture
 
