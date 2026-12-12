@@ -295,7 +295,7 @@ script **probes interfaces live every time** instead of hardcoding `utun8`/`utun
 |---|---|---|
 | `aws` | the AWS Client VPN interface | `lsof` finds the utun held by the `acvc-openvpn` process; falls back to `Connected via utunX` in the AWSVPNClient log |
 | `tencent` | the Tencent Cloud OpenVPN Connect interface | checks the OpenVPN Connect log; falls back to `lsof` on the process |
-| `gp` | the GlobalProtect interface | the interface that routes to the GP DNS servers; falls back to scanning utun0–15 with the `GP_IF_IP_PATTERN` subnet fingerprint (config.sh) |
+| `gp` | the GlobalProtect interface | the interface that routes to the GP DNS servers — unless that utun belongs to another VPN: a full-tunnel push (`redirect-gateway def1`) carries GP's DNS servers too, so the AWS / Tencent tunnels and CGNAT-addressed overlays (Tailscale, NetBird) are never taken for GP; falls back to the lowest-numbered utun0–15 whose address matches the `GP_IF_IP_PATTERN` fingerprint (config.sh) |
 | `netbird` | the NetBird interface | takes the NetBird IP from `netbird status` and finds the utun holding it |
 | `utunN` | literal interface name (legacy, not recommended) | used as-is, no probing |
 | (no colon) | defaults to `aws` | same as `aws` |
@@ -384,9 +384,17 @@ GP_INTERNAL_DOMAINS=(
 
 ### How it works
 
-- On startup, all internal domains are resolved immediately via GP's DNS and written to
+**The domains are only touched while GP is actually connected** — a GlobalProtect app
+merely sitting in the background does not count, and neither does another VPN that
+happens to route to GP's DNS servers. With GP down nothing is resolved and nothing is
+queried; the daemon just re-checks the interface.
+
+- Once GP is connected, all internal domains are resolved via GP's DNS and written to
   `/etc/hosts` (inside a marker block)
 - The guard daemon re-resolves every 30 seconds and updates `/etc/hosts` (IP changes are followed)
+- When GP disconnects, the marker block is removed again: stale entries would keep
+  overriding the system resolver (and NetBird's DNS) for domains this script no longer
+  answers for. It comes back once GP reconnects
 - On exit, the marker block is removed from `/etc/hosts` automatically
 - If a domain falls within netbird's route scope (NetBird connected), netbird DNS
   resolves it dynamically and the `/etc/hosts` write is **skipped**
@@ -402,6 +410,7 @@ GP_INTERNAL_DOMAINS=(
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
 | `./tests/test_endpoint_guard.sh` | unit tests for the endpoint + brook-bypass route guard of this script (mocked `route`/`netstat`/`lsof`/`curl`, every scenario under `set -euo pipefail` like the real guard subshell; no root, no system changes), run with `bash tests/test_endpoint_guard.sh` |
+| `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp hosts file; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
 | `./multiple-vpn-coexisting-brook.sh` | one-command startup script (brook + sing-box proxy scheme; dynamic IP resolution + config generation + route addition + route guard + DNS guard + run lock + trap cleanup) |
 | `/tmp/aws-vpn-proxy/` | runtime state directory (PID files, logs, resolved IPs, run lock) |
 

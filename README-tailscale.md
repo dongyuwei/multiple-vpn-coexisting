@@ -141,7 +141,7 @@ seconds + the GP internal-domain DNS guard writes every 30 seconds; see
 | Batch resolution over ssh | generates 10 random-prefix hostnames locally and carries them all to SG in **one ssh** for a remote dig loop (dns.google DoH fallback without dig); stops early once 3 IPs are collected |
 | UDP OpenVPN probe | crafts the `P_CONTROL_HARD_RESET_CLIENT_V2` first packet; a `HARD_RESET_SERVER` reply confirms UDP 443 is alive (an `nc -uz` empty-packet probe proves nothing; TCP probing is fallback only) |
 | Single-session operations | resolution / withdrawal are both **1 ssh login**: the remote `bash -s` reads prefs → computes the diff → writes back within one session |
-| Route / DNS guards | identical to the brook variant (protected routes repaired every 5 seconds; GP internal domains resolved and written to /etc/hosts every 30 seconds) |
+| Route / DNS guards | identical to the brook variant (protected routes repaired every 5 seconds; GP internal domains resolved and written to /etc/hosts every 30 seconds — only while GP is actually connected) |
 
 ## Usage
 

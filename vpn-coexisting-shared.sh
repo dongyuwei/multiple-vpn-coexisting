@@ -71,6 +71,8 @@ source "$COEXISTING_CONFIG"
 # Marker for dynamic entries in /etc/hosts (used for cleanup)
 HOSTS_MARKER_BEGIN="# --- aws-vpn-proxy hosts begin ---"
 HOSTS_MARKER_END="# --- aws-vpn-proxy hosts end ---"
+# The hosts file the DNS guard maintains; overridable so the tests never touch the real one
+: "${HOSTS_FILE:=/etc/hosts}"
 
 # Whether to proxy the AWS VPN (default false: office networks don't need it, home networks do)
 PROXY_FOR_AWS_VPN=false
@@ -307,26 +309,95 @@ _netbird_domain_in_scope() {
   return 1
 }
 
-# GlobalProtect interface (NetworkExtension framework; lsof doesn't apply)
-# Detect via "the interface that routes to the GP DNS servers"; fallback to the
-# GP_IF_IP_PATTERN subnet fingerprint from config.sh
+# GlobalProtect interface (NetworkExtension framework; lsof doesn't apply); empty
+# unless GP is CONNECTED — its app may sit in the background without a tunnel.
+# Two probes:
+#   1. the interface that routes to a GP DNS server, as long as that utun is GP's own
+#   2. fallback: the lowest-numbered utun whose IPv4 matches the GP_IF_IP_PATTERN
+#      subnet fingerprint from config.sh
+# Probe 1 alone is not enough: a full-tunnel VPN — the AWS endpoint pushes
+# `redirect-gateway def1`, which covers GP's DNS servers like any other address —
+# would lend GP its own utun and make GP look connected. _utun_is_not_gp keeps such
+# interfaces out of both probes
 detect_gp_if() {
-  local ns ifname i ip
+  local ns ifname hits
   for ns in "${GP_DNS_SERVERS[@]}"; do
     ifname=$(route -n get "$ns" 2>/dev/null | awk '/interface/{print $2}' || true)
     case "$ifname" in
-      utun[0-9]*) echo "$ifname"; return 0 ;;
+      utun[0-9]*) ;;
+      *) continue ;;
     esac
+    _utun_is_not_gp "$ifname" && continue
+    echo "$ifname"
+    return 0
   done
-  for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    # Skip the proxy's own interface (marked via TUN_IF, defined by the main script)
-    [ -n "${TUN_IF:-}" ] && [ "utun$i" = "$TUN_IF" ] && continue
-    ip=$(ifconfig "utun$i" 2>/dev/null | awk '/inet /{print $2}' || true)
-    if [ -n "$ip" ] && [ -n "${GP_IF_IP_PATTERN:-}" ] \
-       && echo "$ip" | grep -qE "$GP_IF_IP_PATTERN"; then
-      echo "utun$i"; return 0
-    fi
+  [ -n "${GP_IF_IP_PATTERN:-}" ] || return 0
+  # One ifconfig for all interfaces, lowest utun number first — this used to be an
+  # ifconfig + awk pair for each of utun0..15 on every probe. `inet ` with the trailing
+  # space does not match `inet6`; the first IPv4 of an interface is the one that counts.
+  # The fingerprint reaches awk through its environment (on the awk command itself: an
+  # assignment prefixed to the ifconfig half of the pipeline would not carry over)
+  hits=$(ifconfig 2>/dev/null | GP_FINGERPRINT="$GP_IF_IP_PATTERN" awk -v skip="${TUN_IF:-}" '
+    /^[a-z0-9]+:/ { ifc = $1; sub(/:$/, "", ifc) }
+    /inet / && !seen[ifc]++ {
+      if (ifc ~ /^utun([0-9]|1[0-5])$/ && ifc != skip && $2 ~ ENVIRON["GP_FINGERPRINT"]) {
+        n = substr(ifc, 5) + 0
+        hit[n] = ifc
+      }
+    }
+    END { for (i = 0; i <= 15; i++) if (i in hit) print hit[i] }')
+  while IFS= read -r ifname; do
+    _utun_is_not_gp "$ifname" && continue
+    echo "$ifname"
+    return 0
+  done <<< "$hits"
+  return 0
+}
+
+# First IPv4 address of interface $1 (empty if it has none)
+_if_ipv4() {
+  # No `exit` in the awk: it would leave ifconfig writing into a closed pipe, which
+  # pipefail reports as a failure
+  ifconfig "$1" 2>/dev/null | awk '/inet / && !found++ {print $2}' || true
+  return 0
+}
+
+# True when utun $1 is a tunnel of something other than GP. Routing to GP's DNS servers
+# through it then only means that VPN carries those addresses — not that GP is up
+_utun_is_not_gp() {
+  [ "$1" != "${TUN_IF:-}" ] || return 0
+  local addr
+  addr=$(_if_ipv4 "$1")
+  # Overlay networks (Tailscale, NetBird, ...) address their tunnels from the CGNAT
+  # range 100.64.0.0/10
+  case "$addr" in
+    100.6[4-9].*|100.[7-9][0-9].*|100.1[01][0-9].*|100.12[0-7].*) return 0 ;;
+  esac
+  case "$(_other_vpn_ifs)" in
+    *"|$1|"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Interfaces of the VPNs this library knows by name — every one except GP — as
+# "|utunX|utunY|". NetBird needs no probe of its own: like Tailscale it lives in the
+# CGNAT range, which _utun_is_not_gp rejects before it gets here
+# Probing costs an lsof or two, and the guards ask several times within one round, so
+# the answer is kept in STATE_DIR for OTHER_VPN_IFS_TTL seconds
+OTHER_VPN_IFS_TTL=2
+_other_vpn_ifs() {
+  local cache="$STATE_DIR/other_vpn_ifs.cache" now mtime list="|" ifname
+  now=$(date +%s)
+  mtime=$(stat -f %m "$cache" 2>/dev/null || echo 0)
+  if [ $(( now - mtime )) -lt "$OTHER_VPN_IFS_TTL" ] && [ -s "$cache" ]; then
+    cat "$cache"
+    return 0
+  fi
+  for ifname in $(detect_aws_vpn_if || true) $(detect_tencent_vpn_if || true); do
+    list="$list$ifname|"
   done
+  printf '%s\n' "$list" > "$cache" 2>/dev/null || true
+  printf '%s' "$list"
   return 0
 }
 
@@ -433,24 +504,35 @@ fix_protected_routes_once() {
 
 # Remove the dynamic entries this script added to /etc/hosts (by marker block)
 clean_hosts() {
-  if [ ! -f /etc/hosts ]; then
+  if [ ! -f "$HOSTS_FILE" ]; then
     return
   fi
-  if ! grep -qF "$HOSTS_MARKER_BEGIN" /etc/hosts 2>/dev/null; then
+  if ! _hosts_block_present; then
     return
   fi
   # Note: sed -i needs -i '' on macOS
-  sed -i '' -e "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/d" /etc/hosts 2>/dev/null
+  sed -i '' -e "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/d" "$HOSTS_FILE" 2>/dev/null
   ok "Cleaned dynamic entries from /etc/hosts"
 }
 
-# Resolve internal domains via GP's DNS and update /etc/hosts
-# Returns 0 = /etc/hosts was updated (caller should flush the DNS cache)
-# Returns 1 = not updated (GP not ready / all resolutions failed / content unchanged)
+# True while the marker block is in the hosts file
+_hosts_block_present() {
+  grep -qF "$HOSTS_MARKER_BEGIN" "$HOSTS_FILE" 2>/dev/null
+}
+
+# Resolve internal domains via GP's DNS and update /etc/hosts — but only while GP is
+# really connected. With GP down there is nothing to resolve, and entries written
+# earlier would keep overriding the system resolver (and NetBird's DNS) for domains
+# this script has no business answering for any more
+# Returns 0 = /etc/hosts was updated (the caller should flush the DNS cache)
+# Returns 2 = the entries were removed because GP is not connected (flush as well)
+# Returns 1 = nothing changed (GP not connected and nothing to remove / all resolutions
+#            failed / content unchanged)
 update_hosts() {
   local gp_if nb_if
   gp_if=$(detect_gp_if || true)
   if [ -z "$gp_if" ] || ! ifconfig "$gp_if" >/dev/null 2>&1; then
+    _hosts_block_present && { clean_hosts; return 2; }
     return 1
   fi
   # When NetBird is connected, domains covered by its route scope are left to netbird
@@ -480,15 +562,13 @@ update_hosts() {
   # Compare against the existing marker block: skip rewriting when unchanged, to avoid
   # needlessly touching /etc/hosts + flushing the DNS cache every 30 seconds
   local current
-  current=$(sed -n "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/p" /etc/hosts 2>/dev/null \
+  current=$(sed -n "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/p" "$HOSTS_FILE" 2>/dev/null \
             | grep -vxF -e "$HOSTS_MARKER_BEGIN" -e "$HOSTS_MARKER_END" || true)
   [ "$current" = "$(printf "$entries")" ] && return 1
-  if grep -qF "$HOSTS_MARKER_BEGIN" /etc/hosts 2>/dev/null; then
-    sed -i '' -e "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/d" /etc/hosts 2>/dev/null
-  fi
-  printf "%s\n" "$HOSTS_MARKER_BEGIN" >> /etc/hosts
-  printf "$entries" >> /etc/hosts
-  printf "%s\n" "$HOSTS_MARKER_END" >> /etc/hosts
+  _hosts_block_present && sed -i '' -e "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/d" "$HOSTS_FILE" 2>/dev/null
+  printf "%s\n" "$HOSTS_MARKER_BEGIN" >> "$HOSTS_FILE"
+  printf "$entries" >> "$HOSTS_FILE"
+  printf "%s\n" "$HOSTS_MARKER_END" >> "$HOSTS_FILE"
   return 0
 }
 
@@ -570,20 +650,42 @@ start_route_guard() {
   ok "Route guard daemon started (PID $rg_pid), checking protected routes every 5 seconds"
 }
 
+# Flush the system DNS cache so a hosts change takes effect at once
+_flush_dns_cache() {
+  dscacheutil -flushcache 2>/dev/null
+  killall -HUP mDNSResponder 2>/dev/null || true
+}
+
 # Start the DNS guard daemon (GP internal-domain resolution)
+# GP_INTERNAL_DOMAINS are only touched while GP is connected: with GP down the daemon
+# just re-checks the interface every 30 seconds and otherwise stays idle
 start_dns_guard() {
+  local hosts_rc=0
   # Resolve once immediately
-  update_hosts && ok "/etc/hosts updated with GP internal domains" || warn "GP interface not ready yet; the daemon will resolve automatically once GP is connected"
+  update_hosts || hosts_rc=$?
+  case "$hosts_rc" in
+    0) ok "/etc/hosts updated with GP internal domains" ;;
+    2) ok "Removed the GP internal domains from /etc/hosts (GP is not connected)" ;;
+    *) log "GP is not connected: its internal domains are left alone until GP connects" ;;
+  esac
   # Flush the DNS cache
-  dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null || true
-  # Daemon: re-resolve every 30 seconds (IPs can change)
+  _flush_dns_cache
+  # Daemon: re-resolve every 30 seconds (IPs can change; GP may connect or drop any time)
   (
     while true; do
       sleep 30
-      if update_hosts 2>/dev/null; then
-        dscacheutil -flushcache 2>/dev/null; killall -HUP mDNSResponder 2>/dev/null || true
-        echo "[$(date +%H:%M:%S)] 🔄 Updated /etc/hosts (GP internal domains)"
-      fi
+      hosts_rc=0
+      update_hosts 2>/dev/null || hosts_rc=$?
+      case "$hosts_rc" in
+        0)
+          _flush_dns_cache
+          echo "[$(date +%H:%M:%S)] 🔄 Updated /etc/hosts (GP internal domains)"
+          ;;
+        2)
+          _flush_dns_cache
+          echo "[$(date +%H:%M:%S)] 🔄 Removed the GP internal domains from /etc/hosts (GP is not connected)"
+          ;;
+      esac
     done
   ) >> "$STATE_DIR/dns_guard.log" 2>&1 &
   local dg_pid=$!

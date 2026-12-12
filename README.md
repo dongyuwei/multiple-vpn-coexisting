@@ -23,6 +23,8 @@ This project runs two background guards that keep every VPN on its own lane:
   utun numbers), and NetBird-covered entries are handed to NetBird automatically.
 - **DNS guard** — every 30 seconds, resolves GP-internal domains via GP's DNS servers
   and writes them into `/etc/hosts` (inside a marker block that is cleaned up on exit).
+  Only while GP is actually connected: with GP down nothing is queried, and entries
+  written earlier are removed again.
 
 ### 2. AWS VPN SSO login from China (GFW)
 
@@ -77,6 +79,7 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | `config.sh.example` | template for `config.sh` — your private network config (gitignored, never committed) |
 | `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
 | `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
+| `tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and DNS guard (`bash tests/test_dns_guard.sh`) |
 
 ## Documentation
 
@@ -110,7 +113,8 @@ AWS Client VPN、GlobalProtect（GP）、腾讯云 OpenVPN、NetBird 同时连�
   VPN 接口。接口每次实时探测（绝不硬编码 utun 编号），被 NetBird 覆盖的条目自动
   交给 NetBird。
 - **DNS 守护** —— 每 30 秒用 GP 的 DNS 解析 GP 内部域名并写入 `/etc/hosts`（带标记
-  块，退出时自动清理）。
+  块，退出时自动清理）。只在 GP 真正连接时工作：GP 没连就什么都不查，之前写入的
+  条目也会被移除。
 
 ### 2. 中国大陆的 AWS VPN SSO 登录问题（GFW）
 
@@ -161,6 +165,7 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 | `config.sh.example` | `config.sh` 的模板——你的私有网络配置（gitignore，不入库） |
 | `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
 | `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |
+| `tests/test_dns_guard.sh` | 共享库 GP 接口探测 + DNS 守护的单元测试（`bash tests/test_dns_guard.sh`） |
 
 ## 文档
 
