@@ -94,8 +94,8 @@ is actually responsible for, see FAQ Q3.)
 | Dynamic config generation | after resolving the endpoint IPs, the script **writes them into the sing-box config's `ip_cidr` rules** (adapts automatically when AWS changes IPs) |
 | `ip_cidr` rules | an explicit allowlist of endpoint IPs written at startup; with `final: brook-proxy` (see FAQ Q3) it's belt-and-suspenders rather than mandatory — it exists because the OpenVPN client connects by IP and sniffing can't see a domain |
 | `remote-random-hostname` | the AWS endpoint uses a random prefix each time and its IPs are dynamic; the script resolves them dynamically through the socks5h proxy |
-| Route guard daemon | checks the DB routes every 5 seconds in the background and repairs them automatically when GP or others take over (supports domains, so IP changes are followed too) |
-| Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, its own fast loop; the shared guard's cycle is too slow) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
+| Route guard daemon | woken by every routing-table change (`route -n monitor`, a 30 s fallback poll) and repairs the DB routes automatically when GP or others take over (supports domains, so IP changes are followed too) |
+| Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (its own fast loop, woken by the routing-table change itself; until its monitor has delivered an event it polls every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, and once trusted it idles at most `ENDPOINT_QUIET_INTERVAL` seconds) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
 | Brook upstream bypass | `redirect-gateway def1` covers the whole IPv4 space except the endpoint /32 — including the brook client's own upstream (WSS to the VPS), dragging the tunnel's transport into the tunnel (a loop) and starving the data channel. The guard pins brook's established upstream peers back to the PHYSICAL default gateway (`route get default` — def1 outranks the default route but never replaces it), keeping the outer channel alive for the whole session. The pin exists **only while those /1 routes are installed** and is released as soon as they are gone: a standing static route would outlive a DHCP address change (e.g. after a router reboot) still bound to the interface's old address, after which every connection to the VPS fails locally with `EADDRNOTAVAIL` and the whole brook channel stays dead until the script is stopped. While pinned, the route is re-created whenever the physical path (interface, gateway, or interface address) changes |
 
 ### Dead ends already explored (so you don't have to)
@@ -172,9 +172,9 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 5. **Verify endpoint reachability** (TCP probe on port 443)
 
 **VPN coexistence management (steps 6–8, always running)**:
-6. **Start the route guard daemon** (checks and repairs DB route conflicts every 5 seconds, probing target interfaces live each round)
+6. **Start the route guard daemon** (woken by routing-table changes, polling at most 30 s apart; repairs DB route conflicts, probing target interfaces live each round)
 7. **Repair the DB routes once immediately** (if the AWS VPN isn't connected yet, the guard repairs them automatically once it is)
-8. **Start the DNS guard daemon** (resolves customer internal domains via GP DNS every 30 seconds and updates /etc/hosts)
+8. **Start the DNS guard daemon** (woken by routing-table changes and otherwise every 30 seconds, resolves customer internal domains via GP DNS and updates /etc/hosts)
 
 After startup, press `Ctrl+C` to exit; **routes + /etc/hosts are cleaned up and sing-box
 stopped automatically** (a `trap` catches INT/TERM/EXIT, covering every exit path).
@@ -412,6 +412,7 @@ queried; the daemon just re-checks the interface.
 | `./tests/test_endpoint_guard.sh` | unit tests for the endpoint + brook-bypass route guard of this script (mocked `route`/`netstat`/`lsof`/`curl`, every scenario under `set -euo pipefail` like the real guard subshell; no root, no system changes), run with `bash tests/test_endpoint_guard.sh` |
 | `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp hosts file; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
 | `./tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where every protected route goes, and what a round is allowed to cost (every command mocked or counted, each round under `set -euo pipefail` like the real guard; no root, no system changes), run with `bash tests/test_route_guard.sh` |
+| `./tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: a mock monitor plus one scenario against the real `route monitor` — an unprivileged lookup miss reports on the routing socket; no root, no system changes), run with `bash tests/test_route_events.sh` |
 | `./multiple-vpn-coexisting-brook.sh` | one-command startup script (brook + sing-box proxy scheme; dynamic IP resolution + config generation + route addition + route guard + DNS guard + run lock + trap cleanup) |
 | `/tmp/aws-vpn-proxy/` | runtime state directory (PID files, logs, resolved IPs, run lock) |
 
@@ -441,7 +442,9 @@ queried; the daemon just re-checks the interface.
   peers only every `BROOK_LEARN_INTERVAL` seconds (default 15) — measured at about
   1-1.5 % of one core. Endpoint discovery stops at the first request that fails or
   times out, so a degraded brook channel delays the route guard by one timeout (6 s)
-  per cycle instead of five
+  per cycle instead of five. Since the guards are woken by routing-table changes
+  rather than fixed sleeps, a quiet table costs nothing beyond the fallback round
+  every 30 s
 - **`kill -9` cannot clean up routes**: SIGKILL doesn't fire the trap. But step 0 of the
   next startup clears leftovers, so it's safe
 - **Multi-VPN subnet conflicts**: GP may push subnets that conflict with RDS/Tencent

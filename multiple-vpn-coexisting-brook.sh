@@ -39,14 +39,23 @@ BROOK_SOCKS="socks5h://127.0.0.1:1080"
 # Endpoint IP auto-refresh: re-resolve via brook every N seconds and pin newly appeared
 # endpoint /32s onto $TUN_IF (AWS rotates its endpoint ENI set mid-session)
 ENDPOINT_REFRESH_INTERVAL="${ENDPOINT_REFRESH_INTERVAL:-120}"
-# Dedicated endpoint guard cadence (seconds): re-pin stolen endpoint routes. Must stay
-# far below the OpenVPN ping-restart window (pushed as 20 s) — the client steals the
-# route on EVERY (re)connect, and a slow response kills the tunnel
+# Endpoint guard polling interval (seconds): a round of the guard whenever no
+# routing-table change woke it. Until the guard's monitor of the routing table
+# has delivered an event it polls at this rate, which must stay far below the
+# OpenVPN ping-restart window (pushed as 20 s) — the client steals the route on
+# EVERY (re)connect, and a slow response kills the tunnel
 ENDPOINT_REPIN_INTERVAL="${ENDPOINT_REPIN_INTERVAL:-2}"
 # How often (seconds) the endpoint guard asks lsof for brook's upstream peers — the one
 # expensive call in that loop; everything else is answered from a single routing-table
-# snapshot per round
+# snapshot per round. Also the longest the guard goes without a round once it is woken
+# by routing-table changes: a quieter loop would learn those peers more slowly
 BROOK_LEARN_INTERVAL="${BROOK_LEARN_INTERVAL:-15}"
+# Fallback (seconds): a round of the endpoint guard while the routing table is
+# quiet, once its monitor of the table has delivered an event. Never longer than
+# BROOK_LEARN_INTERVAL (see there)
+ENDPOINT_FALLBACK_INTERVAL="${ENDPOINT_FALLBACK_INTERVAL:-30}"
+ENDPOINT_QUIET_INTERVAL=$ENDPOINT_FALLBACK_INTERVAL
+[ "$ENDPOINT_QUIET_INTERVAL" -le "$BROOK_LEARN_INTERVAL" ] || ENDPOINT_QUIET_INTERVAL=$BROOK_LEARN_INTERVAL
 BROOK_LAST_LEARN=-1000000  # forces learning on the guard's first round
 # VPN_BASE (the AWS VPN endpoint) lives in config.sh (auto-loaded when the shared
 # library is sourced; gitignored)
@@ -71,9 +80,12 @@ ENDPOINT_GUARD_PID_FILE="$STATE_DIR/endpoint_guard.pid"
 #   2. AWS rotates its endpoint ENI set: startup's resolve (random-prefix DNS returns
 #      a random SUBSET of the pool) misses IPs the client may dial later.
 # Countermeasures (two independent loops, both no-ops when everything is fine):
-#   - dedicated endpoint guard (every ENDPOINT_REPIN_INTERVAL seconds, default 2):
-#     a cheap route-table check over the KNOWN endpoint set, purging and re-pinning
-#     anything not on $TUN_IF — ~2 s recovery outruns the 20 s ping-restart clock.
+#   - dedicated endpoint guard (woken by the change itself, since the stolen
+#     route is one — see wait_route_event; it polls every ENDPOINT_REPIN_INTERVAL
+#     seconds, default 2, until its monitor of the routing table has delivered
+#     an event, then every ENDPOINT_QUIET_INTERVAL): a cheap route-table check
+#     over the KNOWN endpoint set, purging and re-pinning anything not on
+#     $TUN_IF — about a second of recovery outruns the 20 s ping-restart clock.
 #     Runs in its own fast subshell: a round of the shared route guard takes several
 #     seconds (it probes interfaces, resolves domains and queries the netbird CLI),
 #     far too slow here.
@@ -87,10 +99,12 @@ KNOWN_IPS_FILE="$STATE_DIR/endpoint_ips.known"
 BYPASS_IPS_FILE="$STATE_DIR/bypass_ips"
 
 # The guard takes ONE snapshot of the routing table per round and answers every lookup
-# from it in pure bash. This loop runs every 2 s, and spawning netstat/awk/grep per
-# lookup, per IP instead costs 20-60 processes and 85-270 ms of CPU per round — up to
-# 13% of a core for a background script. One snapshot per round plus two lsof calls
-# every BROOK_LEARN_INTERVAL seconds stays around 1-1.5% of a core. The snapshot is also
+# from it in pure bash. A round runs on every routing-table change and, while the table
+# is quiet, at its fallback interval (it used to run every 2 s); spawning netstat/awk/grep
+# per lookup, per IP instead costs 20-60 processes and 85-270 ms of CPU per round — up
+# to 13% of a core for a background script at that old cadence. One snapshot per round
+# plus two lsof calls every BROOK_LEARN_INTERVAL seconds stayed around 1-1.5% of a core
+# at the old cadence. The snapshot is also
 # what makes steal detection reliable: `route -n get` is NOT enough, because the
 # client's anti-loop route (gateway-style) and ours (-interface style) can COEXIST in
 # the table with `route get` showing only ours — the table itself is the source of truth.
@@ -271,14 +285,19 @@ _release_bypass_pins() {
 
 repin_bypass_routes() {
   local ip recorded captured was n
+  _BYPASS_LEARN_EVERY_ROUND=0
   _def1_active && captured=0 || captured=1
   # Learn brook's upstream peers at a slow cadence: lsof is by far the most expensive
   # call in this loop (it walks every process's sockets). Learning also happens while
   # nothing captures the upstream, so the IP is already known by the time a full tunnel
   # appears (a dial made during the capture hangs and is never observed). While a tunnel
-  # IS up and nothing is known yet, learn every round.
+  # IS up and nothing is known yet, learn every round — _BYPASS_LEARN_EVERY_ROUND then
+  # keeps the guard loop on its short polling interval (see start_endpoint_guard)
+  if [ "$captured" -eq 0 ] && [ ! -s "$BYPASS_IPS_FILE" ]; then
+    _BYPASS_LEARN_EVERY_ROUND=1
+  fi
   if [ $(( SECONDS - BROOK_LAST_LEARN )) -ge "$BROOK_LEARN_INTERVAL" ] \
-     || { [ "$captured" -eq 0 ] && [ ! -s "$BYPASS_IPS_FILE" ]; }; then
+     || [ "$_BYPASS_LEARN_EVERY_ROUND" = 1 ]; then
     BROOK_LAST_LEARN=$SECONDS
     while IFS= read -r ip; do
       _bypass_has "$ip" || echo "$ip -" >> "$BYPASS_IPS_FILE"
@@ -329,17 +348,26 @@ delete_bypass_routes() {
 
 # Dedicated fast guard: one routing-table snapshot per round, then pure-bash matching
 # (plus lsof every BROOK_LEARN_INTERVAL seconds) — no DNS or netbird calls
+# A round runs on every routing-table change — a stolen endpoint route is one —
+# and, while the table is quiet, at the polling / fallback interval
 start_endpoint_guard() {
   (
+    _guard_shell_init
     while true; do
       _route_table_refresh
       repin_endpoint_routes
       repin_bypass_routes
-      sleep "$ENDPOINT_REPIN_INTERVAL"
+      # While brook's upstream has to be learned on every round, a quiet routing
+      # table is no reason to slow down
+      if [ "${_BYPASS_LEARN_EVERY_ROUND:-0}" = 1 ]; then
+        wait_route_event "$ENDPOINT_REPIN_INTERVAL"
+      else
+        wait_route_event "$ENDPOINT_REPIN_INTERVAL" "$ENDPOINT_QUIET_INTERVAL"
+      fi
     done
   ) >> "$STATE_DIR/endpoint_guard.log" 2>&1 &
   echo $! > "$ENDPOINT_GUARD_PID_FILE"
-  ok "Endpoint guard daemon started (PID $(cat "$ENDPOINT_GUARD_PID_FILE")), re-pinning endpoint + brook bypass routes every ${ENDPOINT_REPIN_INTERVAL}s"
+  ok "Endpoint guard daemon started (PID $(cat "$ENDPOINT_GUARD_PID_FILE")): re-pins endpoint + brook bypass routes on every routing-table change, polling at most ${ENDPOINT_QUIET_INTERVAL}s apart"
 }
 
 discover_endpoint_ips() {

@@ -115,9 +115,9 @@ declared and approved".
 | 3 Take effect | wait for routes, **two-level verification** (up to 90 seconds) | control-plane view: `status --json`'s `PrimaryRoutes` covers all /32s (**stuck here means stuck on manual admin approval**); OS view: `route -n get` confirms the tailscale utun (the utun whose inet address falls in the CGNAT range 100.64.0.0/10 is the tailscale interface) |
 | 4 Probe | a real OpenVPN first-packet handshake | UDP is connectionless, so an `nc -uz` empty-packet probe proves nothing; crafting `P_CONTROL_HARD_RESET_CLIENT_V2` (0x38) and receiving `HARD_RESET_SERVER` confirms the **entire path** (local → tailscale → SG → NAT → endpoint UDP 443) is reachable; inconclusive when tls-crypt silently drops — defer to the actual VPN Client connection |
 
-(Steps 5–7 are identical to the brook variant: the protected-route guard repairs every 5
-seconds + the GP internal-domain DNS guard writes every 30 seconds; see
-`vpn-coexisting-shared.sh`.)
+(Steps 5–7 are identical to the brook variant: the protected-route guard and the GP
+internal-domain DNS guard are woken by routing-table changes and poll at most every
+30 s; see `vpn-coexisting-shared.sh`.)
 
 ### Two easily missed details
 
@@ -141,7 +141,7 @@ seconds + the GP internal-domain DNS guard writes every 30 seconds; see
 | Batch resolution over ssh | generates 10 random-prefix hostnames locally and carries them all to SG in **one ssh** for a remote dig loop (dns.google DoH fallback without dig); stops early once 3 IPs are collected |
 | UDP OpenVPN probe | crafts the `P_CONTROL_HARD_RESET_CLIENT_V2` first packet; a `HARD_RESET_SERVER` reply confirms UDP 443 is alive (an `nc -uz` empty-packet probe proves nothing; TCP probing is fallback only) |
 | Single-session operations | resolution / withdrawal are both **1 ssh login**: the remote `bash -s` reads prefs → computes the diff → writes back within one session |
-| Route / DNS guards | identical to the brook variant (protected routes repaired every 5 seconds; GP internal domains resolved and written to /etc/hosts every 30 seconds — only while GP is actually connected) |
+| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; GP internal domains resolved and written to /etc/hosts on the same events or every 30 seconds — only while GP is actually connected) |
 
 ## Usage
 

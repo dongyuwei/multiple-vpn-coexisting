@@ -23,6 +23,7 @@
 #   coexisting_cleanup                - generic cleanup in cleanup() (stop daemons/hosts/protected routes/lock)
 #   start_route_guard                 - start the route guard daemon
 #   start_dns_guard                   - start the DNS guard daemon
+#   wait_route_event                  - wait for a change of the routing table (or a timeout)
 #   show_coexisting_status            - show VPN interface/protected route/domain status
 #   detect_netbird_if                 - detect the NetBird interface (empty if not installed/connected)
 #
@@ -73,6 +74,15 @@ HOSTS_MARKER_BEGIN="# --- aws-vpn-proxy hosts begin ---"
 HOSTS_MARKER_END="# --- aws-vpn-proxy hosts end ---"
 # The hosts file the DNS guard maintains; overridable so the tests never touch the real one
 : "${HOSTS_FILE:=/etc/hosts}"
+
+# ===== Guard cadence =====
+# Every guard waits for a change of the routing table (wait_route_event) and
+# runs a round only then, or when its fallback time is up. The monitor of the
+# routing table is trusted only once it has delivered an event: until then a
+# guard polls at its short interval, as often as it did before there were events
+ROUTE_GUARD_INTERVAL="${ROUTE_GUARD_INTERVAL:-5}"                      # route guard, monitor not trusted yet
+ROUTE_GUARD_FALLBACK_INTERVAL="${ROUTE_GUARD_FALLBACK_INTERVAL:-30}"    # route guard, monitor trusted
+DNS_GUARD_INTERVAL="${DNS_GUARD_INTERVAL:-30}"                         # DNS guard, trusted or not
 
 # Whether to proxy the AWS VPN (default false: office networks don't need it, home networks do)
 PROXY_FOR_AWS_VPN=false
@@ -781,6 +791,126 @@ coexisting_step0_cleanup() {
   delete_protected_routes
 }
 
+# ===== Routing-table change events =====
+# macOS reports every change of the routing table on a routing socket, and
+# `route -n monitor` prints a few lines for each report. A guard that waits for
+# those lines instead of sleeping is woken by the change itself, and runs no
+# round while the table is quiet.
+#
+# The monitor is trusted only once it has delivered an event to this shell.
+# Until then — no change seen yet, or none can be monitored here — a guard
+# polls at the interval it always used, so nothing reacts slower than before.
+# A monitor that exits is noticed (its output ends), and the wait after that
+# starts another
+#
+# The monitor is read on descriptor 99, far above the low numbers a script's
+# own ad-hoc redirections tend to reach for
+ROUTE_EVENT=""                   # how the last wait_route_event ended: change | timeout
+ROUTE_EVENT_QUIET=1              # seconds of quiet that end a burst of events
+ROUTE_EVENT_MAX_WAIT=5           # a burst longer than this gets its round anyway
+_ROUTE_MONITOR_RETRY=60          # seconds before a monitor that could not run is tried again
+_ROUTE_MONITOR_PID=""            # the `route -n monitor` this shell reads from ("" = none)
+_ROUTE_MONITOR_TRUSTED=0         # 1 once the monitor delivered an event to this shell
+_ROUTE_MONITOR_RETRY_AT=0        # a monitor is not started before this SECONDS value
+_ROUTE_READ=""                   # what _route_event_read ended with: line | quiet | gone
+_ROUTE_EVENT_LINE=""
+
+# Read one line of what the monitor prints, waiting at most $1 seconds
+# Leaves in _ROUTE_READ: line, or quiet (the time passed), or gone (the monitor
+# exited). bash 3.2 reports a timeout and an end of file alike — what tells
+# them apart is that an end of file returns at once, a timeout only after the
+# whole time
+_route_event_read() {
+  local secs="$1" t0 rc=0
+  _ROUTE_READ="quiet"
+  t0=$SECONDS
+  IFS= read -r -t "$secs" -u 99 _ROUTE_EVENT_LINE 2>/dev/null || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    _ROUTE_READ="line"
+  elif [ "$rc" -le 128 ] && [ $(( SECONDS - t0 )) -lt "$secs" ]; then
+    _ROUTE_READ="gone"
+  fi
+  return 0
+}
+
+# Stop and forget this shell's monitor
+_route_monitor_close() {
+  [ -n "${_ROUTE_MONITOR_PID:-}" ] || return 0
+  kill "$_ROUTE_MONITOR_PID" 2>/dev/null || true
+  wait "$_ROUTE_MONITOR_PID" 2>/dev/null || true
+  # The redirection belongs to the group, not to the exec: on an `exec` of its
+  # own it would be permanent, leaving this shell without its error output
+  { exec 99<&-; } 2>/dev/null || true
+  _ROUTE_MONITOR_PID=""
+  _ROUTE_MONITOR_TRUSTED=0
+  return 0
+}
+
+# True when this shell has a monitor to read from, starting one if it may.
+# What a monitor prints at once is no event (a banner, or the exit of one that
+# cannot run here): it gets a second, and whatever it prints in it is dropped
+_route_monitor_open() {
+  [ -n "${_ROUTE_MONITOR_PID:-}" ] && return 0
+  [ "$SECONDS" -ge "$_ROUTE_MONITOR_RETRY_AT" ] || return 1
+  if ! command -v route >/dev/null 2>&1; then
+    _ROUTE_MONITOR_RETRY_AT=$(( SECONDS + _ROUTE_MONITOR_RETRY ))
+    return 1
+  fi
+  _ROUTE_MONITOR_TRUSTED=0
+  # The `exec` leaves the process substitution's PID route's own — the one
+  # _route_monitor_close stops
+  exec 99< <(exec route -n monitor 2>/dev/null)
+  _ROUTE_MONITOR_PID=$!
+  _route_event_read 1
+  if [ "$_ROUTE_READ" = "gone" ]; then
+    _route_monitor_close
+    _ROUTE_MONITOR_RETRY_AT=$(( SECONDS + _ROUTE_MONITOR_RETRY ))
+    return 1
+  fi
+  return 0
+}
+
+# Wait for a change of the routing table, leaving in ROUTE_EVENT what ended the
+# wait: change, or timeout once the time was up
+# $1 is that time; with $2 it is only how long to wait once the monitor is
+# trusted — the fallback for an event that never came
+wait_route_event() {
+  local secs="$1" first=0
+  ROUTE_EVENT="timeout"
+  if ! _route_monitor_open; then
+    sleep "$secs"
+    return 0
+  fi
+  if [ "$_ROUTE_MONITOR_TRUSTED" = 1 ] && [ $# -ge 2 ]; then secs="$2"; fi
+  _route_event_read "$secs"
+  if [ "$_ROUTE_READ" != "line" ]; then
+    # The time passed, or the monitor exited: nothing to act on until the next round
+    [ "$_ROUTE_READ" = "gone" ] && _route_monitor_close
+    return 0
+  fi
+  _ROUTE_MONITOR_TRUSTED=1
+  first=$SECONDS
+  # One change comes as several lines and a VPN connecting as dozens of
+  # messages: wait for one quiet second before acting on the burst, but no
+  # longer than ROUTE_EVENT_MAX_WAIT of real time — what is still arriving then
+  # gets a round of its own
+  while [ $(( SECONDS - first )) -lt "$ROUTE_EVENT_MAX_WAIT" ]; do
+    _route_event_read "$ROUTE_EVENT_QUIET"
+    [ "$_ROUTE_READ" = "line" ] || break
+  done
+  [ "$_ROUTE_READ" = "gone" ] && _route_monitor_close
+  ROUTE_EVENT="change"
+  return 0
+}
+
+# What every guard subshell does first. It owns a route monitor, and must not
+# leave it behind: TERM is trapped so that stopping the guard runs the EXIT trap
+# (bash runs neither when it dies of an untrapped signal)
+_guard_shell_init() {
+  trap 'exit 143' TERM
+  trap '_route_monitor_close' EXIT
+}
+
 # ===== Daemon management =====
 
 # Start the route guard daemon (repairs protected-route conflicts)
@@ -788,17 +918,18 @@ coexisting_step0_cleanup() {
 # (the brook variant uses it to refresh endpoint routes); hook failures are ignored
 start_route_guard() {
   (
+    _guard_shell_init
     while true; do
       fix_protected_routes_once
       if command -v coexisting_guard_hook >/dev/null 2>&1; then
         coexisting_guard_hook || true
       fi
-      sleep 5
+      wait_route_event "$ROUTE_GUARD_INTERVAL" "$ROUTE_GUARD_FALLBACK_INTERVAL"
     done
   ) >> "$STATE_DIR/route_guard.log" 2>&1 &
   local rg_pid=$!
   echo "$rg_pid" > "$ROUTE_GUARD_PID_FILE"
-  ok "Route guard daemon started (PID $rg_pid), checking protected routes every 5 seconds"
+  ok "Route guard daemon started (PID $rg_pid): a round on every routing-table change, polling at most ${ROUTE_GUARD_FALLBACK_INTERVAL}s apart"
 }
 
 # Flush the system DNS cache so a hosts change takes effect at once
@@ -821,10 +952,12 @@ start_dns_guard() {
   esac
   # Flush the DNS cache
   _flush_dns_cache
-  # Daemon: re-resolve every 30 seconds (IPs can change; GP may connect or drop any time)
+  # Daemon: re-resolve every DNS_GUARD_INTERVAL seconds (IPs can change), and at
+  # once when the routing table changes — GP connecting or dropping is one
   (
+    _guard_shell_init
     while true; do
-      sleep 30
+      wait_route_event "$DNS_GUARD_INTERVAL"
       hosts_rc=0
       update_hosts 2>/dev/null || hosts_rc=$?
       case "$hosts_rc" in
@@ -841,7 +974,7 @@ start_dns_guard() {
   ) >> "$STATE_DIR/dns_guard.log" 2>&1 &
   local dg_pid=$!
   echo "$dg_pid" > "$DNS_GUARD_PID_FILE"
-  ok "DNS guard daemon started (PID $dg_pid), re-resolving GP internal domains every 30 seconds"
+  ok "DNS guard daemon started (PID $dg_pid), woken by routing-table changes and otherwise re-resolving every ${DNS_GUARD_INTERVAL}s"
 }
 
 # ===== Cleanup (generic part) =====

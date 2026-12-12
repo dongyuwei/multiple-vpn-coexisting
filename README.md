@@ -18,11 +18,13 @@ internal domains don't resolve at all.
 
 This project runs two background guards that keep every VPN on its own lane:
 
-- **Route guard** — every 5 seconds, pins each protected DB endpoint with a `/32` host
+- **Route guard** — woken by every change of the routing table (`route -n monitor`;
+  a 30-second poll as the fallback), pins each protected DB endpoint with a `/32` host
   route onto the correct VPN interface. Interfaces are probed live (never hardcoded
   utun numbers), and NetBird-covered entries are handed to NetBird automatically.
-- **DNS guard** — every 30 seconds, resolves GP-internal domains via GP's DNS servers
-  and writes them into `/etc/hosts` (inside a marker block that is cleaned up on exit).
+- **DNS guard** — woken by the same routing-table changes and otherwise every 30
+  seconds, resolves GP-internal domains via GP's DNS servers and writes them into
+  `/etc/hosts` (inside a marker block that is cleaned up on exit).
   Only while GP is actually connected: with GP down nothing is queried, and entries
   written earlier are removed again.
 
@@ -81,6 +83,7 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
 | `tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and DNS guard (`bash tests/test_dns_guard.sh`) |
 | `tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where each protected route goes, and what a round is allowed to cost (`bash tests/test_route_guard.sh`) |
+| `tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: mock monitor + one scenario against the real `route monitor`; `bash tests/test_route_events.sh`) |
 
 ## Documentation
 
@@ -110,12 +113,12 @@ AWS Client VPN、GlobalProtect（GP）、腾讯云 OpenVPN、NetBird 同时连�
 
 本项目运行两个后台守护，让每个 VPN 各走各的车道：
 
-- **路由守护** —— 每 5 秒把每个受保护的 DB endpoint 用 `/32` host 路由钉回正确的
-  VPN 接口。接口每次实时探测（绝不硬编码 utun 编号），被 NetBird 覆盖的条目自动
-  交给 NetBird。
-- **DNS 守护** —— 每 30 秒用 GP 的 DNS 解析 GP 内部域名并写入 `/etc/hosts`（带标记
-  块，退出时自动清理）。只在 GP 真正连接时工作：GP 没连就什么都不查，之前写入的
-  条目也会被移除。
+- **路由守护** —— 路由表一变就被唤醒（`route -n monitor`；无变化时最多每 30 秒
+  兜底轮询一次），把每个受保护的 DB endpoint 用 `/32` host 路由钉回正确的 VPN 接口。
+  接口每次实时探测（绝不硬编码 utun 编号），被 NetBird 覆盖的条目自动交给 NetBird。
+- **DNS 守护** —— 被同样的路由表变化唤醒，否则每 30 秒一次，用 GP 的 DNS 解析 GP
+  内部域名并写入 `/etc/hosts`（带标记块，退出时自动清理）。只在 GP 真正连接时工作：
+  GP 没连就什么都不查，之前写入的条目也会被移除。
 
 ### 2. 中国大陆的 AWS VPN SSO 登录问题（GFW）
 
@@ -168,6 +171,7 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 | `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |
 | `tests/test_dns_guard.sh` | 共享库 GP 接口探测 + DNS 守护的单元测试（`bash tests/test_dns_guard.sh`） |
 | `tests/test_route_guard.sh` | 共享库路由守护单轮的单元测试：每条保护路由落到哪个接口、一轮允许多少开销（`bash tests/test_route_guard.sh`） |
+| `tests/test_route_events.sh` | 守护对路由表变化等待逻辑的单元测试（`wait_route_event`：mock 监听 + 一条真实 `route monitor` 场景；`bash tests/test_route_events.sh`） |
 
 ## 文档
 
