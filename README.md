@@ -52,7 +52,7 @@ cp config.sh.example config.sh                          # your networks — edit
 cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json  # brook variant only
 
 # 2. Office network — VPN coexistence management only
-sudo bash ./multiple-vpn-coexisting-without-proxy.sh
+sudo bash ./multiple-vpn-coexisting-brook.sh          # no flag: needs neither sing-box nor brook
 
 # 3. Home network / from China — proxy the endpoint + coexistence management
 sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn      # needs ./sing-box + brook on 1080
@@ -71,9 +71,8 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 
 | File | Purpose |
 |---|---|
-| `multiple-vpn-coexisting-brook.sh` | brook + sing-box proxy variant (full-featured) |
+| `multiple-vpn-coexisting-brook.sh` | brook + sing-box proxy variant; without `--proxy-for-aws-vpn` it only manages coexistence |
 | `multiple-vpn-coexisting-tailscale.sh` | Tailscale subnet-routes proxy variant (dependency-free on the Mac) |
-| `multiple-vpn-coexisting-without-proxy.sh` | coexistence management only (no proxy) |
 | `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, run lock |
 | `config.sh.example` | template for `config.sh` — your private network config (gitignored, never committed) |
 | `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
@@ -138,7 +137,7 @@ cp config.sh.example config.sh                          # 你的网络信息—�
 cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json  # 仅 brook 方案需要
 
 # 2. 公司网络 —— 只做 VPN 共存管理
-sudo bash ./multiple-vpn-coexisting-without-proxy.sh
+sudo bash ./multiple-vpn-coexisting-brook.sh          # 不带参数：既不需要 sing-box 也不需要 brook
 
 # 3. 家庭网络 / 中国大陆 —— 代理 endpoint + 共存管理
 sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn      # 需要 ./sing-box + brook(1080)
@@ -156,9 +155,8 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 
 | 文件 | 作用 |
 |---|---|
-| `multiple-vpn-coexisting-brook.sh` | brook + sing-box 代理方案（功能完整版） |
+| `multiple-vpn-coexisting-brook.sh` | brook + sing-box 代理方案；不带 `--proxy-for-aws-vpn` 时只做共存管理 |
 | `multiple-vpn-coexisting-tailscale.sh` | Tailscale subnet routes 代理方案（Mac 端零依赖） |
-| `multiple-vpn-coexisting-without-proxy.sh` | 仅 VPN 共存管理（无代理） |
 | `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、运行锁 |
 | `config.sh.example` | `config.sh` 的模板——你的私有网络配置（gitignore，不入库） |
 | `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
