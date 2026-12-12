@@ -64,6 +64,9 @@ source "$COEXISTING_CONFIG"
 : "${DNS_GUARD_PID_FILE:=$STATE_DIR/dns_guard.pid}"
 : "${LOCK_DIR:=$STATE_DIR/run.lock}"
 : "${RESOLVER_LIST_FILE:=$STATE_DIR/resolver_files.list}"
+# Every IP this script has pinned as a protected route, so cleanup can undo the pins
+# even when the name behind them can no longer be resolved
+: "${PINNED_ROUTES_FILE:=$STATE_DIR/protected_routes.pinned}"
 
 # ===== Shared configuration =====
 # User network config (PINNED_PROTECTED_ROUTES / GP_DNS_SERVERS / GP_INTERNAL_DOMAINS /
@@ -557,6 +560,24 @@ _resolve_names() {
   return 0
 }
 
+# dig the given names at GP's DNS servers — first server that answers wins — and
+# print "<name> <ip>" for every A record, the same output format as _resolve_names
+# so callers can treat the two alike. A gp-role entry can only be resolved this way:
+# system DNS neither knows GP's internal zones nor routes its queries at GP's
+# servers, and it does not read /etc/hosts either — where the DNS guard may have
+# written the very answer
+_resolve_names_gp() {
+  local name ns ip
+  [ $# -gt 0 ] || return 0
+  for name in "$@"; do
+    for ns in "${GP_DNS_SERVERS[@]}"; do
+      ip=$(dig +short +time=2 +tries=1 "@$ns" "$name" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | head -1 || true)
+      [ -n "$ip" ] && { printf '%s %s\n' "$name" "$ip"; break; }
+    done
+  done
+  return 0
+}
+
 # Resolve a protected-route entry's key into a list of IPs: domain → dig (A records
 # only), IP → returned as-is
 # With $2 — the _resolve_names output for a whole round — the domain is looked up
@@ -575,14 +596,31 @@ resolve_entry_ips() {
 }
 
 # Delete all protected routes (shared by cleanup and step 0; the interface name doesn't
-# matter for deletion — deleting by IP is enough)
+# matter for deletion — deleting by IP is enough). Two sources, so a route is removed
+# even when its name can no longer be resolved:
+#   1. the record of every IP this script ever pinned (STATE_DIR survives a
+#      disconnect, so a GP route is undone even after GP's DNS became unreachable)
+#   2. the configured entries themselves, resolved by role: gp-role names at GP's DNS
+#      servers, the rest at the system resolver
 delete_protected_routes() {
-  local entry key ip
-  for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
-    IFS=$'\t' read -r key _ <<< "$(parse_protected_entry "$entry")"
-    for ip in $(resolve_entry_ips "$key"); do
-      route -n delete -host "$ip" 2>/dev/null && ok "Deleted protected route $ip ($key)" || true
-    done
+  local entry key role ip
+  if [ -f "$PINNED_ROUTES_FILE" ]; then
+    while IFS= read -r ip; do
+      [ -n "$ip" ] || continue
+      route -n delete -host "$ip" 2>/dev/null && ok "Deleted protected route $ip (recorded)" || true
+    done < "$PINNED_ROUTES_FILE"
+    rm -f "$PINNED_ROUTES_FILE"
+  fi
+  for entry in ${PINNED_PROTECTED_ROUTES[@]+"${PINNED_PROTECTED_ROUTES[@]}"}; do   # bash 3.2 + set -u: an empty array must not look unbound
+    _split_protected_entry "$entry" key role
+    case "${role:-aws}" in
+      gp) for ip in $(resolve_entry_ips "$key" "$(_resolve_names_gp "$key")"); do
+            route -n delete -host "$ip" 2>/dev/null && ok "Deleted protected route $ip ($key)" || true
+          done ;;
+    *)  for ip in $(resolve_entry_ips "$key"); do
+          route -n delete -host "$ip" 2>/dev/null && ok "Deleted protected route $ip ($key)" || true
+        done ;;
+    esac
   done
 }
 
@@ -610,11 +648,11 @@ _pinned_target_if() {
 # Only prints when an actual repair happens; silently skips when the interface isn't
 # ready or the route is already correct
 fix_protected_routes_once() {
-  local entry key role target_if ip current_if nb_if answers="" checked="|" name_list
+  local entry key role target_if ip current_if nb_if answers="" answers_gp="" answers_role checked="|" name_list gp_list
   # What the round finds out once and then reuses for every protected route: each
   # role's interface and each domain's addresses. Probing and digging again for every
   # route, as this used to, was most of a round's cost
-  local roles=" " names=" "
+  local roles=" " names=" " gp_names=" "
   local ROUND_AWS_IF ROUND_GP_IF ROUND_TENCENT_IF ROUND_NB_IF
   # Unset, not merely declared: bash 3.2 creates a `local X` that has no outer
   # counterpart as SET to an empty value — and "set" is what tells resolve_target_if and
@@ -625,12 +663,17 @@ fix_protected_routes_once() {
   if [ -n "$nb_if" ] && ! ifconfig "$nb_if" >/dev/null 2>&1; then
     nb_if=""
   fi
-  for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
+  for entry in ${PINNED_PROTECTED_ROUTES[@]+"${PINNED_PROTECTED_ROUTES[@]}"}; do   # bash 3.2 + set -u: an empty array must not look unbound
     _split_protected_entry "$entry" key role
     case "$roles" in *" ${role:-aws} "*) ;; *) roles="$roles${role:-aws} " ;; esac
     case "$key" in
       *[a-zA-Z]*) case "$names" in *" $key "*) ;; *) names="$names$key " ;; esac ;;
     esac
+    if [ "${role:-aws}" = gp ]; then
+      case "$key" in
+        *[a-zA-Z]*) case "$gp_names" in *" $key "*) ;; *) gp_names="$gp_names$key " ;; esac ;;
+      esac
+    fi
   done
   # The GP probe rules out the AWS and Tencent interfaces (see _utun_is_not_gp), so a
   # round that needs GP needs those two as well — probed here, in that order
@@ -645,13 +688,20 @@ fix_protected_routes_once() {
     IFS=' ' read -r -a name_list <<< "$names"     # split into words, no globbing
     answers=$(_resolve_names "${name_list[@]}")
   fi
+  # gp-role names need their own resolver (see _resolve_names_gp) — asked once for
+  # the whole round, like the system ones
+  if [ "$gp_names" != " " ]; then
+    IFS=' ' read -r -a gp_list <<< "$gp_names"
+    answers_gp=$(_resolve_names_gp "${gp_list[@]}")
+  fi
   case "$roles" in *" aws "*)    ROUND_AWS_IF=$(detect_aws_vpn_if || true) ;; esac
   case "$roles" in *" tencent "*) ROUND_TENCENT_IF=$(detect_tencent_vpn_if || true) ;; esac
   case "$roles" in *" gp "*)     ROUND_GP_IF=$(detect_gp_if || true) ;; esac
   case "$roles" in *" netbird "*) ROUND_NB_IF="$nb_if" ;; esac
-  for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
+  for entry in ${PINNED_PROTECTED_ROUTES[@]+"${PINNED_PROTECTED_ROUTES[@]}"}; do   # bash 3.2 + set -u: an empty array must not look unbound
     _split_protected_entry "$entry" key role
-    for ip in $(resolve_entry_ips "$key" "$answers"); do
+    case "${role:-aws}" in gp) answers_role="$answers_gp" ;; *) answers_role="$answers" ;; esac
+    for ip in $(resolve_entry_ips "$key" "$answers_role"); do
       target_if=$(_pinned_target_if "$key" "$role" "$ip" "$nb_if" || true)
       # Interface not ready (VPN not connected) → skip, probe again next round
       if [ -z "$target_if" ]; then
@@ -667,8 +717,11 @@ fix_protected_routes_once() {
         # Note || true: deleting a non-existent route fails, which must not let set -e
         # kill the guard daemon
         route -n delete -host "$ip" 2>/dev/null || true
-        route -n add -host "$ip" -interface "$target_if" 2>/dev/null \
-          && echo "[$(date +%H:%M:%S)] 🔄 Repaired protected route: $ip ($key) -> $target_if (was: ${current_if:-none})" || true
+        if route -n add -host "$ip" -interface "$target_if" 2>/dev/null; then
+          echo "[$(date +%H:%M:%S)] 🔄 Repaired protected route: $ip ($key) -> $target_if (was: ${current_if:-none})"
+          # remember the pin, so cleanup can undo it even when the name no longer resolves
+          grep -qxF "$ip" "$PINNED_ROUTES_FILE" 2>/dev/null || printf '%s\n' "$ip" >> "$PINNED_ROUTES_FILE" 2>/dev/null || true
+        fi
       fi
     done
   done
@@ -730,7 +783,7 @@ _update_hosts_file() {
     _netbird_refresh_scope_cache || true
   fi
   local entries="" domain ns ip
-  for domain in "${GP_INTERNAL_DOMAINS[@]}"; do
+  for domain in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     if [ -n "$nb_if" ] && _netbird_domain_in_scope "$domain"; then
       continue
     fi
@@ -781,7 +834,7 @@ _resolver_ours_present() {
 # configured domain whose file carries the marker (an older run's list may be lost)
 clean_resolver_files() {
   local f removed=0
-  for f in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null) "${GP_INTERNAL_DOMAINS[@]}"; do
+  for f in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null) ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     case "$f" in ""|*/*) continue ;; esac
     [ -f "$RESOLVER_DIR/$f" ] || continue
     _resolver_file_is_ours "$RESOLVER_DIR/$f" || continue
@@ -806,7 +859,7 @@ _update_resolver_files() {
   if [ -n "$nb_if" ]; then
     _netbird_refresh_scope_cache || true
   fi
-  for domain in "${GP_INTERNAL_DOMAINS[@]}"; do
+  for domain in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     # the domain is the file name: nothing path-like belongs in it
     case "$domain" in ""|*/*|.*)
       warn "DNS guard: not a usable resolver domain: $domain"
@@ -1158,13 +1211,18 @@ show_coexisting_status() {
   echo ""
   echo "Guarded protected routes:"
   local entry key role covered ips ip
-  for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
+  for entry in ${PINNED_PROTECTED_ROUTES[@]+"${PINNED_PROTECTED_ROUTES[@]}"}; do   # bash 3.2 + set -u: an empty array must not look unbound
     IFS=$'\t' read -r key role <<< "$(parse_protected_entry "$entry")"
     covered=""
     if [ -n "$nb_if_now" ]; then
       # Same criteria as the guard: check the netbird domain list first for domains,
-      # then whether the resolved IP falls inside a scope subnet
-      ips=$(resolve_entry_ips "$key")
+      # then whether the resolved IP falls inside a scope subnet — with the same
+      # per-role resolver choice
+      if [ "$role" = gp ]; then
+        ips=$(resolve_entry_ips "$key" "$(_resolve_names_gp "$key")")
+      else
+        ips=$(resolve_entry_ips "$key")
+      fi
       if [ -n "$ips" ]; then
         for ip in $ips; do
           if [ "$(_pinned_target_if "$key" "$role" "$ip" "$nb_if_now" || true)" = "$nb_if_now" ]; then
@@ -1181,7 +1239,7 @@ show_coexisting_status() {
   echo ""
   echo "Guarded GP internal domains:"
   local d
-  for d in "${GP_INTERNAL_DOMAINS[@]}"; do
+  for d in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     if [ -n "$nb_if_now" ] && _netbird_domain_in_scope "$d"; then
       echo "  - $d ← taken over by netbird"
     else

@@ -224,14 +224,17 @@ _anycase() {
 
 # dig — answers come from MOCK_DIG_FILE ("name<TAB>answer,answer..."; "cname:<target>"
 # is the CNAME record in front of the addresses). Printed the way dig prints them, in
-# the +short form as well as in the question/answer listing
+# the +short form as well as in the question/answer listing. A name the system file
+# does not know is looked up in MOCK_DIG_GP_FILE instead, but ONLY when an @server was
+# given: those are the GP-only names, invisible to the system resolver
 dig() {
   echo "dig" >> "$ZC_CALLS"
-  local short=0 a n answers name rec owner
+  local short=0 server="" a n answers name rec owner
   local names=()
   for a in "$@"; do
     case "$a" in
       +short) short=1 ;;
+      @*) server="${a#@}" ;;
       +*|@*) ;;
       *) names+=("$a") ;;
     esac
@@ -245,6 +248,11 @@ dig() {
     while IFS=$'\t' read -r name a; do
       if [[ "$name" == $ANYCASE ]]; then answers="$a"; break; fi
     done < "$MOCK_DIG_FILE"
+    if [ -z "$answers" ] && [ -n "$server" ] && [ -f "${MOCK_DIG_GP_FILE:-}" ]; then
+      while IFS=$'\t' read -r name a; do
+        if [[ "$name" == $ANYCASE ]]; then answers="$a"; break; fi
+      done < "$MOCK_DIG_GP_FILE"
+    fi
     [ -n "$answers" ] || continue
     # owner of the records: the name itself, and the target once a CNAME was seen
     owner="$n"
@@ -295,6 +303,7 @@ export MOCK_ROUTE_STATE="$WORLD/routes.txt"
 export MOCK_PGREP_FILE="$WORLD/pgrep.tsv"
 export MOCK_LSOF_FILE="$WORLD/lsof.tsv"
 export MOCK_DIG_FILE="$WORLD/dig.tsv"
+export MOCK_DIG_GP_FILE="$WORLD/dig-gp.tsv"
 export MOCK_NETBIRD_ROUTES="$WORLD/netbird-routes.txt"
 
 cat > "$MOCK_DIG_FILE" <<'EOF'
@@ -307,6 +316,9 @@ legacy.example.com	203.0.113.13
 nb-db.example.net	192.0.2.70
 db.corp.example.test	192.0.2.80
 EOF
+
+# only GP's DNS knows this one (asked with an @server; the system resolver never sees it)
+printf 'gponly.example.test\t192.0.2.90\n' > "$MOCK_DIG_GP_FILE"
 
 cat > "$MOCK_NETBIRD_ROUTES" <<'EOF'
 Available Networks:
@@ -598,7 +610,7 @@ run_round
 t_round_quiet "next round has nothing left to repair"
 is "routes unchanged"                      "$(routes_now)" "$ALL_UP_ROUTES"
 t_budget "$BUDGET_ALL_UP" "steady-state round stays within its budget"
-t_used 1 dig "one dig for the whole round"
+t_used 2 dig "one dig per resolver: the system's and GP's"
 t_used 2 pgrep "each VPN process is looked up once"
 t_used 2 lsof "each VPN process's file descriptors are read once"
 t_used 1 netbird "NetBird is asked once"
@@ -681,6 +693,37 @@ t_round "round with GP entries only runs cleanly"
 is "GP routes are pinned"                  "$(routes_now)" "$(printf '198.51.100.20 utun5\n198.51.100.21 utun5')"
 t_used 1 stat "the AWS/Tencent interfaces come from the round"
 t_used 0 cat "... not from the interface list's cache file"
+
+echo ""
+echo "== A gp-role name that only GP's DNS can answer =="
+# System DNS knows nothing of it (and does not read /etc/hosts either): before the
+# per-role resolution, such an entry was silently never pinned
+world_all_up
+: > "$MOCK_ROUTE_STATE"
+saved_routes=("${PINNED_PROTECTED_ROUTES[@]}")
+PINNED_PROTECTED_ROUTES=("gponly.example.test:gp")
+run_round
+t_round "round with a GP-only name runs cleanly"
+is "pinned onto GP's interface from GP's DNS answer"    "$(route_of 192.0.2.90)" "utun5"
+is "the pin is recorded for cleanup"                    "$(grep -cx 192.0.2.90 "$STATE_DIR/protected_routes.pinned" 2>/dev/null || echo 0)" "1"
+
+# GP down: nothing resolves, so nothing new gets pinned — and the route pinned while
+# GP was up stays (the guard repairs, it never unpins on a disconnect)
+MOCK_IFACES="lo0=127.0.0.1 en0=192.0.2.10"
+MOCK_ROUTES=""
+: > "$MOCK_PGREP_FILE"
+: > "$MOCK_LSOF_FILE"
+rm -f "$STATE_DIR/other_vpn_ifs.cache"
+run_round
+t_round "GP down: the GP-only name is skipped quietly"
+is "... and the old pin stays"                          "$(route_of 192.0.2.90)" "utun5"
+
+# ... but cleanup still removes it: from the record, not from a lookup no one can
+# answer any more
+PINNED_PROTECTED_ROUTES=()
+delete_protected_routes
+is "cleanup deletes the recorded pin even with GP down" "$(routes_now)" ""
+PINNED_PROTECTED_ROUTES=("${saved_routes[@]}")
 
 echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"
