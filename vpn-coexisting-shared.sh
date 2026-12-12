@@ -117,23 +117,33 @@ parse_coexisting_args() {
 }
 
 # ===== Automatic interface detection =====
+# True when interface $1 has an IPv4 address
+# No `ifconfig | grep -q` for this: grep -q quits at the first match, and when that
+# cuts ifconfig off with a SIGPIPE, pipefail turns the pipeline into a failure — an
+# interface that does have an address would then look like one without
+_if_has_ipv4() {
+  case "$(ifconfig "$1" 2>/dev/null || true)" in *"inet "*) return 0 ;; esac
+  return 1
+}
+
 # macOS: openvpn-like processes hold a utun_control FD when creating a utun;
 #        lsof shows [ctl com.apple.net.utun_control id X unit N];
 #        verified that unit N maps to utun(N-1) (OpenVPN Connect: unit=9 ↔ utun8).
 # Args: $1 = process match pattern (for pgrep -f)
 # Output: utun interface name (e.g. utun8); empty if not connected/not found
 _vpn_if_by_lsof() {
-  local pattern="$1" pid unit cand
+  local pattern="$1" pid hit unit cand
   for pid in $(pgrep -f "$pattern" 2>/dev/null || true); do
-    unit=$(lsof -nP -p "$pid" 2>/dev/null \
-            | grep -oE 'utun_control id [0-9]+ unit [0-9]+' \
-            | grep -oE 'unit [0-9]+' | awk '{print $2}' | tail -1 || true)
-    [ -z "$unit" ] && continue
+    # Last "[ctl com.apple.net.utun_control id X unit N]" line of that process
+    hit=$(lsof -nP -p "$pid" 2>/dev/null \
+            | grep -oE 'utun_control id [0-9]+ unit [0-9]+' | tail -1 || true)
+    [ -z "$hit" ] && continue
+    unit="${hit##* }"
     # unit N → utun(N-1); verify it exists and has an inet address; try utunN as well (defensive)
     cand="utun$((unit - 1))"
-    if ifconfig "$cand" 2>/dev/null | grep -q 'inet '; then echo "$cand"; return 0; fi
+    if _if_has_ipv4 "$cand"; then echo "$cand"; return 0; fi
     cand="utun${unit}"
-    if ifconfig "$cand" 2>/dev/null | grep -q 'inet '; then echo "$cand"; return 0; fi
+    if _if_has_ipv4 "$cand"; then echo "$cand"; return 0; fi
   done
   return 0
 }
@@ -143,8 +153,10 @@ _vpn_if_by_lsof() {
 _vpn_if_by_log() {
   local logf="$1" cand
   [ -f "$logf" ] || return 0
-  cand=$(grep -oE 'Connected via utun[0-9]+' "$logf" 2>/dev/null | tail -1 | grep -oE 'utun[0-9]+' || true)
-  [ -n "$cand" ] && ifconfig "$cand" 2>/dev/null | grep -q 'inet ' && echo "$cand"
+  # Last "Connected via utunX" in the log, then the interface name alone
+  cand=$(grep -oE 'Connected via utun[0-9]+' "$logf" 2>/dev/null | tail -1 || true)
+  cand="${cand##* }"
+  [ -n "$cand" ] && _if_has_ipv4 "$cand" && echo "$cand"
   return 0
 }
 
@@ -196,25 +208,39 @@ _netbird_cli_to_file() {
 # Not installed / daemon not connected / interface missing → returns empty
 detect_netbird_if() {
   command -v netbird >/dev/null 2>&1 || return 0
-  local status_file nbip cand
+  local status_file nbip line
   status_file="$STATE_DIR/netbird_status.raw"
   _netbird_cli_to_file "$status_file" "$NETBIRD_CLI_TIMEOUT" netbird status \
     || { rm -f "$status_file" 2>/dev/null; return 0; }
-  nbip=$(grep -m1 '^NetBird IP:' "$status_file" 2>/dev/null \
-           | awk '{print $3}' | cut -d/ -f1)
+  # "NetBird IP: 100.64.0.2/16" → the address without its prefix length
+  nbip=""
+  while IFS= read -r line; do
+    case "$line" in
+      "NetBird IP:"*)
+        read -r _ _ nbip _ <<< "$line"
+        nbip="${nbip%%/*}"
+        break
+        ;;
+    esac
+  done < "$status_file" 2>/dev/null
   rm -f "$status_file" 2>/dev/null
   [ -z "$nbip" ] && return 0
-  for cand in $(ifconfig -l 2>/dev/null | tr ' ' '\n' | grep '^utun'); do
-    if ifconfig "$cand" 2>/dev/null | awk '/inet /{print $2}' | grep -qx "$nbip"; then
-      echo "$cand"
-      return 0
-    fi
-  done
+  # One ifconfig for every tunnel — this used to be an ifconfig + awk + grep trio per
+  # utun on every guard round. First utun in interface order whose IPv4 is the NetBird
+  # IP wins. No `exit` in the awk: pipefail would report the ifconfig side as a failure
+  ifconfig 2>/dev/null | awk -v ip="$nbip" '
+    /^[a-z0-9]+:/ { ifc = $1; sub(/:$/, "", ifc) }
+    /inet / { if (ifc ~ /^utun/ && $2 == ip && !found++) print ifc }' || true
   return 0
 }
 
-# Path of the NetBird route scope cache file
-_netbird_scope_file() { printf '%s/netbird_scope.txt' "$STATE_DIR"; }
+# Path of the NetBird route scope cache file. Given $1, it is stored in the variable of
+# that name instead of printed: the coverage checks ask on every protected route, and a
+# command substitution is a fork each time
+_netbird_scope_file() {
+  if [ $# -gt 0 ]; then printf -v "$1" '%s/netbird_scope.txt' "$STATE_DIR"
+  else printf '%s/netbird_scope.txt' "$STATE_DIR"; fi
+}
 
 # Refresh the NetBird route scope cache (reused within the TTL)
 # Parses netbird routes list (Selected entries only) into "N <cidr>" / "D <domain>" lines:
@@ -224,7 +250,7 @@ _netbird_scope_file() { printf '%s/netbird_scope.txt' "$STATE_DIR"; }
 # falling back to the interface configured on the entry)
 _netbird_refresh_scope_cache() {
   local scope_file tmp parsed now mtime
-  scope_file=$(_netbird_scope_file)
+  _netbird_scope_file scope_file
   if [ -f "$scope_file" ]; then
     now=$(date +%s)
     mtime=$(stat -f %m "$scope_file" 2>/dev/null || echo 0)
@@ -264,12 +290,17 @@ _netbird_refresh_scope_cache() {
   return 0
 }
 
-# IPv4 → 32-bit integer; non-zero on invalid input
+# IPv4 → 32-bit integer, left in IP_INT (empty on invalid input, with a non-zero status)
+# No echo to capture: _netbird_ip_in_scope converts two addresses per network for every
+# protected route, and a command substitution is a fork each time. The matching itself
+# stays in the shell as well — those greps were the largest single share of a guard
+# round's processes
 _ip_to_int() {
   local a b c d
-  echo "$1" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+  IP_INT=""
+  [[ "$1" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
   IFS=. read -r a b c d <<< "$1"
-  echo $(( (a << 24) + (b << 16) + (c << 8) + d ))
+  IP_INT=$(( (a << 24) + (b << 16) + (c << 8) + d ))
 }
 
 # Whether an IP falls inside a CIDR subnet (IPv4 only)
@@ -277,11 +308,13 @@ _ip_in_cidr() {
   local ip="$1" cidr="$2" len mask ip_int net_int
   [[ "$cidr" == */* ]] || return 1
   len="${cidr#*/}"
-  echo "$len" | grep -qE '^[0-9]+$' || return 1
+  [[ "$len" =~ ^[0-9]+$ ]] || return 1
   [ "$len" -ge 0 ] && [ "$len" -le 32 ] || return 1
   [ "$len" -eq 0 ] && return 0
-  ip_int=$(_ip_to_int "$ip") || return 1
-  net_int=$(_ip_to_int "${cidr%/*}") || return 1
+  _ip_to_int "$ip" || return 1
+  ip_int="$IP_INT"
+  _ip_to_int "${cidr%/*}" || return 1
+  net_int="$IP_INT"
   mask=$(( (0xFFFFFFFF << (32 - len)) & 0xFFFFFFFF ))
   [ $(( ip_int & mask )) -eq $(( net_int & mask )) ]
 }
@@ -289,28 +322,52 @@ _ip_in_cidr() {
 # Whether an IP is inside the NetBird route scope (refresh the scope cache via
 # _netbird_refresh_scope_cache first)
 _netbird_ip_in_scope() {
-  local scope_file cidr
-  scope_file=$(_netbird_scope_file)
+  local scope_file line
+  _netbird_scope_file scope_file
   [ -s "$scope_file" ] || return 1
-  while IFS= read -r cidr; do
-    _ip_in_cidr "$1" "$cidr" && return 0
-  done < <(grep '^N ' "$scope_file" 2>/dev/null | awk '{print $2}')
+  # The scope file is read as it is; a grep | awk pair used to feed this loop once
+  # per protected route. `|| [ -n "$line" ]`: a last line without its newline still counts
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "N "*) _ip_in_cidr "$1" "${line#N }" && return 0 ;;
+    esac
+  done 2>/dev/null < "$scope_file"
   return 1
 }
 
 # Whether a domain is inside the NetBird route scope (exact match + "*.xxx" wildcard suffix)
 _netbird_domain_in_scope() {
-  local scope_file d pat
-  scope_file=$(_netbird_scope_file)
+  local scope_file d pat line
+  _netbird_scope_file scope_file
   [ -s "$scope_file" ] || return 1
-  d=$(printf '%s' "$1" | tr 'A-Z' 'a-z')
-  while IFS= read -r pat; do
+  # The scope's domains are lowercase; a key needs a `tr` only when it has capitals
+  # (the usual lowercase name then costs no process, and every protected route asks)
+  case "$1" in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) d=$(printf '%s' "$1" | tr 'A-Z' 'a-z') ;;
+    *) d="$1" ;;
+  esac
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      "D "*) pat="${line#D }" ;;
+      *) continue ;;
+    esac
     case "$pat" in
       "$d") return 0 ;;
       "*"*) [[ "$d" == *."${pat#\*.}" ]] && return 0 ;;
     esac
-  done < <(grep '^D ' "$scope_file" 2>/dev/null | awk '{print $2}')
+  done 2>/dev/null < "$scope_file"
   return 1
+}
+
+# The interface the kernel routes $1 through (empty when there is no route)
+# The `interface:` line is picked out in the shell; an awk at the end of the pipeline
+# used to double the processes of every lookup
+_route_interface() {
+  local field value
+  while read -r field value; do
+    if [ "$field" = "interface:" ]; then printf '%s' "$value"; return 0; fi
+  done <<< "$(route -n get "$1" 2>/dev/null || true)"
+  return 0
 }
 
 # GlobalProtect interface (NetworkExtension framework; lsof doesn't apply); empty
@@ -326,7 +383,7 @@ _netbird_domain_in_scope() {
 detect_gp_if() {
   local ns ifname hits
   for ns in "${GP_DNS_SERVERS[@]}"; do
-    ifname=$(route -n get "$ns" 2>/dev/null | awk '/interface/{print $2}' || true)
+    ifname=$(_route_interface "$ns")
     case "$ifname" in
       utun[0-9]*) ;;
       *) continue ;;
@@ -391,6 +448,15 @@ _utun_is_not_gp() {
 OTHER_VPN_IFS_TTL=2
 _other_vpn_ifs() {
   local cache="$STATE_DIR/other_vpn_ifs.cache" now mtime list="|" ifname
+  # Inside a guard round that has probed both of them (see resolve_target_if — every
+  # round with a GP entry has): answer from that instead of the cache, which has
+  # always expired by the next round and would cost the lsof/log probing all over
+  if [ -n "${ROUND_AWS_IF+set}" ] && [ -n "${ROUND_TENCENT_IF+set}" ]; then
+    [ -z "$ROUND_AWS_IF" ] || list="$list$ROUND_AWS_IF|"
+    [ -z "$ROUND_TENCENT_IF" ] || list="$list$ROUND_TENCENT_IF|"
+    printf '%s' "$list"
+    return 0
+  fi
   now=$(date +%s)
   mtime=$(stat -f %m "$cache" 2>/dev/null || echo 0)
   if [ $(( now - mtime )) -lt "$OTHER_VPN_IFS_TTL" ] && [ -s "$cache" ]; then
@@ -408,38 +474,81 @@ _other_vpn_ifs() {
 # Role name → actual interface (probed live on every call, handling connect/disconnect)
 #   aws → AWS VPN, gp → GlobalProtect, tencent → Tencent Cloud,
 #   netbird → NetBird, anything else → literal interface name
+# Inside a guard round the answer is ROUND_<ROLE>_IF: fix_protected_routes_once probes
+# each role once per round and fills these, however many protected routes name the
+# role (it used to be one probe chain per route). A probed role leaves its variable
+# set even when nothing was found. For a role the round did not probe — and anywhere
+# outside a round, such as the status display and the DNS guard — the variable is
+# unset and the probe runs live
 resolve_target_if() {
+  local ifname
   case "$1" in
-    aws|"")   detect_aws_vpn_if ;;
-    gp)       detect_gp_if ;;
-    tencent)  detect_tencent_vpn_if ;;
-    netbird)  detect_netbird_if ;;
-    *)        echo "$1" ;;
+    aws|"")   ifname="${ROUND_AWS_IF-$(detect_aws_vpn_if)}" ;;
+    gp)       ifname="${ROUND_GP_IF-$(detect_gp_if)}" ;;
+    tencent)  ifname="${ROUND_TENCENT_IF-$(detect_tencent_vpn_if)}" ;;
+    netbird)  ifname="${ROUND_NB_IF-$(detect_netbird_if)}" ;;
+    *)        ifname="$1" ;;
   esac
+  [ -z "$ifname" ] || echo "$ifname"
+  return 0
 }
 
 # ===== Protected routes =====
 
-# Parse a PINNED_PROTECTED_ROUTES entry into key + role
-# Output: "key\trole" (role=aws when there's no colon)
-parse_protected_entry() {
-  local entry="$1"
-  if [[ "$entry" == *:* ]]; then
-    printf '%s\t%s' "${entry%%:*}" "${entry##*:}"
+# Split a PINNED_PROTECTED_ROUTES entry into the variables named by $2 (key) and $3
+# (role; aws when the entry has no colon)
+_split_protected_entry() {
+  if [[ "$1" == *:* ]]; then
+    printf -v "$2" '%s' "${1%%:*}"
+    printf -v "$3" '%s' "${1##*:}"
   else
-    printf '%s\taws' "$entry"
+    printf -v "$2" '%s' "$1"
+    printf -v "$3" '%s' aws
   fi
 }
 
-# Resolve a protected-route entry's key into a list of IPs: domain → dig (keep pure IP
-# lines only), IP → returned as-is
+# Parse a PINNED_PROTECTED_ROUTES entry into key + role
+# Output: "key\trole" (role=aws when there's no colon)
+parse_protected_entry() {
+  local key role
+  _split_protected_entry "$1" key role
+  printf '%s\t%s' "$key" "$role"
+}
+
+# dig the names in one process; prints "<name> <ip>" for every A record, grouped by
+# name. One guard round resolves all of its domains this way — it used to run one dig
+# per protected route. The question lines tell the names apart: behind a CNAME the A
+# records carry the target's name, so the owner name alone could not
+# Nothing is printed for a name dig got no answer for, or when dig itself fails
+_resolve_names() {
+  local out name type ip q=""
+  [ $# -gt 0 ] || return 0
+  out=$(dig +noall +question +answer +time=2 +tries=1 "$@" 2>/dev/null || true)
+  while read -r name _ _ type ip _; do
+    case "$name" in
+      ';;'*) ;;                                     # section headers of other dig builds
+      ';'*) q="${name#;}"; q="${q%.}" ;;            # a question: the answers belong to it
+      *) [ -n "$q" ] && [ "$type" = "A" ] && printf '%s %s\n' "$q" "$ip" ;;
+    esac
+  done <<< "$out"
+  return 0
+}
+
+# Resolve a protected-route entry's key into a list of IPs: domain → dig (A records
+# only), IP → returned as-is
+# With $2 — the _resolve_names output for a whole round — the domain is looked up
+# there instead of getting a dig of its own
 resolve_entry_ips() {
-  local key="$1"
-  if echo "$key" | grep -qE "[a-zA-Z]"; then
-    dig +short +time=2 +tries=1 "$key" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true
-  else
-    echo "$key"
-  fi
+  local key="${1%.}" name ip
+  case "$key" in
+    *[a-zA-Z]*) ;;
+    *) printf '%s\n' "$1"; return 0 ;;
+  esac
+  [ $# -ge 2 ] || set -- "$key" "$(_resolve_names "$key")"
+  while read -r name ip _; do
+    [ "$name" = "$key" ] && [ -n "$ip" ] && printf '%s\n' "$ip"
+  done <<< "$2"
+  return 0
 }
 
 # Delete all protected routes (shared by cleanup and step 0; the interface name doesn't
@@ -478,21 +587,59 @@ _pinned_target_if() {
 # Only prints when an actual repair happens; silently skips when the interface isn't
 # ready or the route is already correct
 fix_protected_routes_once() {
-  local entry key role target_if ip current_if nb_if
+  local entry key role target_if ip current_if nb_if answers="" checked="|" name_list
+  # What the round finds out once and then reuses for every protected route: each
+  # role's interface and each domain's addresses. Probing and digging again for every
+  # route, as this used to, was most of a round's cost
+  local roles=" " names=" "
+  local ROUND_AWS_IF ROUND_GP_IF ROUND_TENCENT_IF ROUND_NB_IF
+  # Unset, not merely declared: bash 3.2 creates a `local X` that has no outer
+  # counterpart as SET to an empty value — and "set" is what tells resolve_target_if and
+  # _other_vpn_ifs that this round has probed the role
+  unset ROUND_AWS_IF ROUND_GP_IF ROUND_TENCENT_IF ROUND_NB_IF
   _netbird_refresh_scope_cache || true
   nb_if=$(detect_netbird_if || true)
   if [ -n "$nb_if" ] && ! ifconfig "$nb_if" >/dev/null 2>&1; then
     nb_if=""
   fi
   for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
-    IFS=$'\t' read -r key role <<< "$(parse_protected_entry "$entry")"
-    for ip in $(resolve_entry_ips "$key"); do
+    _split_protected_entry "$entry" key role
+    case "$roles" in *" ${role:-aws} "*) ;; *) roles="$roles${role:-aws} " ;; esac
+    case "$key" in
+      *[a-zA-Z]*) case "$names" in *" $key "*) ;; *) names="$names$key " ;; esac ;;
+    esac
+  done
+  # The GP probe rules out the AWS and Tencent interfaces (see _utun_is_not_gp), so a
+  # round that needs GP needs those two as well — probed here, in that order
+  case "$roles" in
+    *" gp "*)
+      for role in aws tencent; do
+        case "$roles" in *" $role "*) ;; *) roles="$roles$role " ;; esac
+      done
+      ;;
+  esac
+  if [ "$names" != " " ]; then
+    IFS=' ' read -r -a name_list <<< "$names"     # split into words, no globbing
+    answers=$(_resolve_names "${name_list[@]}")
+  fi
+  case "$roles" in *" aws "*)    ROUND_AWS_IF=$(detect_aws_vpn_if || true) ;; esac
+  case "$roles" in *" tencent "*) ROUND_TENCENT_IF=$(detect_tencent_vpn_if || true) ;; esac
+  case "$roles" in *" gp "*)     ROUND_GP_IF=$(detect_gp_if || true) ;; esac
+  case "$roles" in *" netbird "*) ROUND_NB_IF="$nb_if" ;; esac
+  for entry in "${PINNED_PROTECTED_ROUTES[@]}"; do
+    _split_protected_entry "$entry" key role
+    for ip in $(resolve_entry_ips "$key" "$answers"); do
       target_if=$(_pinned_target_if "$key" "$role" "$ip" "$nb_if" || true)
       # Interface not ready (VPN not connected) → skip, probe again next round
-      if [ -z "$target_if" ] || ! ifconfig "$target_if" >/dev/null 2>&1; then
+      if [ -z "$target_if" ]; then
         continue
       fi
-      current_if=$(route -n get "$ip" 2>/dev/null | awk '/interface/{print $2}')
+      # ifconfig once per interface per round, not once per route
+      case "$checked" in
+        *"|$target_if|"*) ;;
+        *) ifconfig "$target_if" >/dev/null 2>&1 || continue; checked="$checked$target_if|" ;;
+      esac
+      current_if=$(_route_interface "$ip")
       if [ "$current_if" != "$target_if" ]; then
         # Note || true: deleting a non-existent route fails, which must not let set -e
         # kill the guard daemon

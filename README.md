@@ -80,6 +80,7 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
 | `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
 | `tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and DNS guard (`bash tests/test_dns_guard.sh`) |
+| `tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where each protected route goes, and what a round is allowed to cost (`bash tests/test_route_guard.sh`) |
 
 ## Documentation
 
@@ -166,6 +167,7 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 | `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
 | `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |
 | `tests/test_dns_guard.sh` | 共享库 GP 接口探测 + DNS 守护的单元测试（`bash tests/test_dns_guard.sh`） |
+| `tests/test_route_guard.sh` | 共享库路由守护单轮的单元测试：每条保护路由落到哪个接口、一轮允许多少开销（`bash tests/test_route_guard.sh`） |
 
 ## 文档
 

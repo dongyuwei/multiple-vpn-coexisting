@@ -411,6 +411,7 @@ queried; the daemon just re-checks the interface.
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
 | `./tests/test_endpoint_guard.sh` | unit tests for the endpoint + brook-bypass route guard of this script (mocked `route`/`netstat`/`lsof`/`curl`, every scenario under `set -euo pipefail` like the real guard subshell; no root, no system changes), run with `bash tests/test_endpoint_guard.sh` |
 | `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp hosts file; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
+| `./tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where every protected route goes, and what a round is allowed to cost (every command mocked or counted, each round under `set -euo pipefail` like the real guard; no root, no system changes), run with `bash tests/test_route_guard.sh` |
 | `./multiple-vpn-coexisting-brook.sh` | one-command startup script (brook + sing-box proxy scheme; dynamic IP resolution + config generation + route addition + route guard + DNS guard + run lock + trap cleanup) |
 | `/tmp/aws-vpn-proxy/` | runtime state directory (PID files, logs, resolved IPs, run lock) |
 
@@ -430,7 +431,12 @@ queried; the daemon just re-checks the interface.
   the VPN disconnected the script leaves no static route behind — making this
   automatic; before the guard existed this exact push caused a
   connect/drop cycle every ~25 s
-- **Cost of the guards**: the endpoint guard takes one routing-table snapshot per round
+- **Cost of the guards**: the route guard finds out each VPN's interface and each
+  domain's addresses once per round and reuses them for every protected route (it used
+  to probe and dig again for each one), and answers NetBird-coverage questions in the
+  shell: 17 processes per round with no VPN up, 37 with AWS, GP, Tencent and NetBird
+  all connected (it was 105 and 327) — about 1.7 % of one core while idle, down from
+  6 %. The endpoint guard takes one routing-table snapshot per round
   and answers every lookup from it in the shell, asking `lsof` for brook's upstream
   peers only every `BROOK_LEARN_INTERVAL` seconds (default 15) — measured at about
   1-1.5 % of one core. Endpoint discovery stops at the first request that fails or
