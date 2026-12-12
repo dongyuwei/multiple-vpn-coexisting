@@ -509,4 +509,8 @@ echo ""
 
 # Keep running (Ctrl+C fires the INT trap -> exit -> EXIT trap does the unified cleanup)
 log "Running... (Ctrl+C to exit)"
-while true; do sleep 86400; done
+# sleep in the background and wait: bash defers its INT/TERM/EXIT traps while it
+# waits out a FOREGROUND command, so `kill <pid>` on this script would sit there
+# for a day without cleaning anything up (measured on this bash 3.2: still alive
+# 2 s after SIGTERM). In the background the traps run at once
+sleep 86400 & wait

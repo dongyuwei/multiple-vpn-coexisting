@@ -736,5 +736,9 @@ log "Running... (Ctrl+C to exit)"
 if $PROXY_FOR_AWS_VPN; then
   wait "$SB_PID" 2>/dev/null || true
 else
-  while true; do sleep 86400; done
+  # sleep in the background and wait: bash defers its INT/TERM/EXIT traps while
+  # it waits out a FOREGROUND command, so `kill <pid>` on this script would sit
+  # there for a day without cleaning anything up (measured on this bash 3.2:
+  # still alive 2 s after SIGTERM). In the background the traps run at once
+  sleep 86400 & wait
 fi
