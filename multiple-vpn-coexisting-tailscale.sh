@@ -94,6 +94,8 @@ REAL_HOME=""
 [ -n "$REAL_USER" ] && REAL_HOME=$(eval echo "~${REAL_USER}")
 
 sg_ssh() {
+  # (the arguments are meant to expand on this side, before the remote shell sees them)
+  # shellcheck disable=SC2029
   if [ -n "$REAL_USER" ]; then
     sudo -u "$REAL_USER" env HOME="$REAL_HOME" ${SSH_AUTH_SOCK:+SSH_AUTH_SOCK="$SSH_AUTH_SOCK"} \
       ssh "${SSH_OPTS[@]}" "$SG_SSH" "$@"
@@ -108,6 +110,7 @@ sg_ssh() {
 # (modern tailscale up only applies explicitly given flags, leaving exit-node and other
 # settings untouched)
 sg_set_routes() {
+  # shellcheck disable=SC2029  # $routes_csv is meant to expand on this side
   local routes_csv="$1"
   if [ -n "$routes_csv" ]; then
     sg_ssh "tailscale set --advertise-routes='${routes_csv}'" >/dev/null 2>&1 && return 0
@@ -196,7 +199,11 @@ if $PROXY_FOR_AWS_VPN; then
     fi
     if [ "$ROUTE_ALL" != "True" ]; then
       log "Enabling accept-routes (accept subnet routes)..."
-      "$TS_BIN" set --accept-routes=true && ok "accept-routes enabled" || warn "Failed to enable; do it manually: $TS_BIN set --accept-routes=true"
+      if "$TS_BIN" set --accept-routes=true; then
+        ok "accept-routes enabled"
+      else
+        warn "Failed to enable; do it manually: $TS_BIN set --accept-routes=true"
+      fi
     fi
   fi
 
@@ -274,6 +281,7 @@ if $PROXY_FOR_AWS_VPN; then
   # parentheses and would mistake the case pattern's *) for the end of $( )), so output
   # is redirected to a temp file and read back
   RESOLVED_FILE="$STATE_DIR/resolved_ips"
+  # shellcheck disable=SC2086  # one hostname per word is what the remote loop reads
   if ! sg_ssh bash -s -- $HOSTS > "$RESOLVED_FILE" <<'REMOTE_EOF'
 IPS=""
 for H in "$@"; do

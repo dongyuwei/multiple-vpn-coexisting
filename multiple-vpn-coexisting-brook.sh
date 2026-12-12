@@ -117,9 +117,11 @@ _route_table_refresh() { ROUTE_TABLE=$(netstat -rn -f inet 2>/dev/null) || true;
 #   ROUTE_IFACES  every distinct interface carrying it, e.g. "|en0|"
 # Both are just "|" when the destination has no row of its own (the default route applies)
 _route_scan() {
+  # shellcheck disable=SC2034  # flags is only a positional sink in the read below
   local dest gw flags iface row
   [ -n "${ROUTE_TABLE:-}" ] || _route_table_refresh
   ROUTE_ROWS="|"; ROUTE_IFACES="|"  # "|" alone = no row of its own
+  # shellcheck disable=SC2034  # flags is a positional sink in this read
   while read -r dest gw flags iface _; do
     [ "${dest%/32}" = "$1" ] || continue
     case "$gw" in link#*) gw="-" ;; esac
@@ -247,8 +249,10 @@ _bypass_record() {  # $1 = ip, $2 = key ("-" = known but not pinned); rewrites t
 }
 
 brook_peer_ips() {  # established remote peers of whatever listens on the brook socks5 port
+  # shellcheck disable=SC2034  # f1..f8 are positional sinks in the read below
   local pid f1 f2 f3 f4 f5 f6 f7 f8 line remote rip seen="|"
   for pid in $(lsof -nP -iTCP:1080 -sTCP:LISTEN -t 2>/dev/null); do
+    # shellcheck disable=SC2034  # f1..f8 are positional sinks in this read
     while read -r f1 f2 f3 f4 f5 f6 f7 f8 line; do
       line="${line%%(*}"
       remote="${line#*->}"
@@ -371,7 +375,7 @@ start_endpoint_guard() {
 }
 
 discover_endpoint_ips() {
-  local now last stamp prefix host ip i
+  local now last stamp prefix host ip
   now=$(date +%s)
   stamp="$STATE_DIR/endpoint_refresh.stamp"
   last=$(cat "$stamp" 2>/dev/null || echo 0)
@@ -387,7 +391,7 @@ discover_endpoint_ips() {
   # guard's loop, and five 6 s timeouts in a row would stall that guard for 30 s out of
   # every 120 — exactly when the brook channel is degraded. A reply without a usable A
   # record is a different case: lookups keep going, only the request is known to work
-  for i in 1 2 3 4 5; do
+  for _ in 1 2 3 4 5; do
     prefix=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
     host="${prefix}.${VPN_BASE}"
     answer=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null) || break
@@ -447,7 +451,11 @@ cleanup() {
     while IFS= read -r ip; do
       [ -z "$ip" ] && continue
       if route -n get "$ip" 2>/dev/null | grep -q "$TUN_IF"; then
-        route -n delete -host "$ip" 2>/dev/null && ok "Removed route $ip -> $TUN_IF" || warn "Failed to remove route $ip"
+        if route -n delete -host "$ip" 2>/dev/null; then
+          ok "Removed route $ip -> $TUN_IF"
+        else
+          warn "Failed to remove route $ip"
+        fi
       fi
     done < "$RESOLVED_IPS_FILE"
     rm -f "$RESOLVED_IPS_FILE"
@@ -521,7 +529,7 @@ if $PROXY_FOR_AWS_VPN; then
   # ===== Step 1: resolve the AWS endpoint IP (remotely, via brook) =====
   log "Step 1: Resolving the AWS VPN endpoint IP via brook..."
   IPS=""
-  for i in $(seq 1 10); do
+  for _ in $(seq 1 10); do
     PREFIX=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
     HOST="${PREFIX}.${VPN_BASE}"
     IP=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${HOST}&type=A" \
@@ -659,7 +667,11 @@ PYEOF
     if route -n get "$ip" 2>/dev/null | grep -q "$TUN_IF"; then
       warn "$ip is already on $TUN_IF, skipping"
     else
-      route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null && ok "Route: $ip -> $TUN_IF" || warn "Failed to add route $ip"
+      if route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null; then
+        ok "Route: $ip -> $TUN_IF"
+      else
+        warn "Failed to add route $ip"
+      fi
     fi
   done
   # Dedicated fast guard: the VPN client re-adds an anti-loop route for the dialed

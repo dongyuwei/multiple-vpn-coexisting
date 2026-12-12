@@ -1,0 +1,20 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install shellcheck
+        run: brew install shellcheck
+
+      - name: Shellcheck the scripts
+        run: shellcheck -s bash vpn-coexisting-shared.sh multiple-vpn-coexisting-brook.sh multiple-vpn-coexisting-tailscale.sh
+
+      - name: Run every test suite
+        run: bash tests/run.sh

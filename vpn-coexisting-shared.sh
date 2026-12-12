@@ -32,6 +32,7 @@
 # ===== Precondition: STATE_DIR must be set by the main script before sourcing =====
 if [ -z "${STATE_DIR:-}" ]; then
   echo "Error: STATE_DIR must be set before sourcing vpn-coexisting-shared.sh" >&2
+  # shellcheck disable=SC2317  # reached only when sourcing fails
   return 1 2>/dev/null || exit 1
 fi
 
@@ -43,6 +44,7 @@ fi
 # guard itself wouldn't parse without it.
 if ! eval '( : < <(:) )' 2>/dev/null; then
   echo "Error: vpn-coexisting-shared.sh must be run/sourced with bash (current shell does not support process substitution)" >&2
+  # shellcheck disable=SC2317  # reached only when sourcing fails
   return 1 2>/dev/null || exit 1
 fi
 
@@ -54,6 +56,7 @@ fi
 COEXISTING_CONFIG="${COEXISTING_CONFIG:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config.sh}"
 if [ ! -f "$COEXISTING_CONFIG" ]; then
   echo "Error: missing user network config $COEXISTING_CONFIG (gitignored; copy it from config.sh.example and fill it in)" >&2
+  # shellcheck disable=SC2317  # reached only when sourcing fails
   return 1 2>/dev/null || exit 1
 fi
 # shellcheck source=/dev/null
@@ -101,6 +104,8 @@ ROUTE_GUARD_FALLBACK_INTERVAL="${ROUTE_GUARD_FALLBACK_INTERVAL:-30}"    # route 
 DNS_GUARD_INTERVAL="${DNS_GUARD_INTERVAL:-30}"                         # DNS guard, trusted or not
 
 # Whether to proxy the AWS VPN (default false: office networks don't need it, home networks do)
+# (read by the main scripts)
+# shellcheck disable=SC2034
 PROXY_FOR_AWS_VPN=false
 
 # ===== NetBird-first routing =====
@@ -136,6 +141,7 @@ parse_coexisting_args() {
         PROXY_FOR_AWS_VPN=true
         ;;
       --proxy-for-aws-vpn=*)
+        # shellcheck disable=SC2034
         PROXY_FOR_AWS_VPN=false
         ;;
     esac
@@ -369,7 +375,7 @@ _netbird_domain_in_scope() {
   # The scope's domains are lowercase; a key needs a `tr` only when it has capitals
   # (the usual lowercase name then costs no process, and every protected route asks)
   case "$1" in
-    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) d=$(printf '%s' "$1" | tr 'A-Z' 'a-z') ;;
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) d=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') ;;
     *) d="$1" ;;
   esac
   while IFS= read -r line || [ -n "$line" ]; do
@@ -789,7 +795,7 @@ _update_hosts_file() {
     fi
     ip=""
     for ns in "${GP_DNS_SERVERS[@]}"; do
-      ip=$(dig +short +time=2 +tries=1 @${ns} "$domain" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | head -1)
+      ip=$(dig +short +time=2 +tries=1 "@${ns}" "$domain" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | head -1)
       [ -n "$ip" ] && break
     done
     if [ -n "$ip" ]; then
@@ -804,11 +810,13 @@ _update_hosts_file() {
   local current
   current=$(sed -n "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/p" "$HOSTS_FILE" 2>/dev/null \
             | grep -vxF -e "$HOSTS_MARKER_BEGIN" -e "$HOSTS_MARKER_END" || true)
-  [ "$current" = "$(printf "$entries")" ] && return 1
+  [ "$current" = "$(printf '%b' "$entries")" ] && return 1
   _hosts_block_present && sed -i '' -e "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/d" "$HOSTS_FILE" 2>/dev/null
-  printf "%s\n" "$HOSTS_MARKER_BEGIN" >> "$HOSTS_FILE"
-  printf "$entries" >> "$HOSTS_FILE"
-  printf "%s\n" "$HOSTS_MARKER_END" >> "$HOSTS_FILE"
+  {
+    printf '%s\n' "$HOSTS_MARKER_BEGIN"
+    printf '%b' "$entries"   # the entries carry \t and \n escapes
+    printf '%s\n' "$HOSTS_MARKER_END"
+  } >> "$HOSTS_FILE"
   return 0
 }
 
@@ -885,12 +893,14 @@ nameserver $ns"
   done
   # files from earlier rounds (or an older run) that are no longer wanted would keep
   # steering their domain's queries at GP's DNS
+  # shellcheck disable=SC2013  # the list is one domain per word on purpose
   for recorded in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null); do
     case "$want_list" in *" $recorded "*) continue ;; esac
     if [ -f "$RESOLVER_DIR/$recorded" ] && _resolver_file_is_ours "$RESOLVER_DIR/$recorded"; then
       rm -f "$RESOLVER_DIR/$recorded" && changed=1
     fi
   done
+  # shellcheck disable=SC2086  # one domain per word is what the list file holds
   printf '%s\n' $want_list > "$RESOLVER_LIST_FILE" 2>/dev/null || true
   [ "$changed" = 1 ] && return 0
   return 1
@@ -985,6 +995,8 @@ coexisting_step0_cleanup() {
 #
 # The monitor is read on descriptor 99, far above the low numbers a script's
 # own ad-hoc redirections tend to reach for
+# (read after wait_route_event by callers and tests)
+# shellcheck disable=SC2034
 ROUTE_EVENT=""                   # how the last wait_route_event ended: change | timeout
 ROUTE_EVENT_QUIET=1              # seconds of quiet that end a burst of events
 ROUTE_EVENT_MAX_WAIT=5           # a burst longer than this gets its round anyway
@@ -1056,6 +1068,7 @@ _route_monitor_open() {
 # trusted — the fallback for an event that never came
 wait_route_event() {
   local secs="$1" first=0
+  # shellcheck disable=SC2034
   ROUTE_EVENT="timeout"
   if ! _route_monitor_open; then
     sleep "$secs"
@@ -1079,6 +1092,7 @@ wait_route_event() {
     [ "$_ROUTE_READ" = "line" ] || break
   done
   [ "$_ROUTE_READ" = "gone" ] && _route_monitor_close
+  # shellcheck disable=SC2034
   ROUTE_EVENT="change"
   return 0
 }
