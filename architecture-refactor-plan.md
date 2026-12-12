@@ -5,6 +5,56 @@
 > 简称：`brook.sh` 指 `multiple-vpn-coexisting-brook.sh`，`tailscale.sh` 指
 > `multiple-vpn-coexisting-tailscale.sh`，`shared.sh` 指 `vpn-coexisting-shared.sh`。
 
+## 〇、进展（2026-12-13 凌晨，分支 `feat/event-driven-and-resolver-dns`）
+
+以下各项已完成并提交；`bash tests/run.sh` 全部通过（246 条断言），shellcheck 0.11.0
+无告警。需要真机验证的项见下方清单。
+
+| 计划项 | 状态 | 提交 |
+|---|---|---|
+| 一.1 `kill <pid>` 不触发清理 | ✅ | `e00c7d2` |
+| 一.2 互斥检查单向 | ✅ 双向化 | `f9ddeaf` |
+| 一.3 `domain:gp` 解析不出来 | ✅（另加 pinned 记录供清理） | `91a89bc` |
+| 二.3 触发模型：事件驱动 + 兜底轮询 | ✅ | `ccc5e80` |
+| 二.5 known 集合只增不减 | ✅ | `52a8617` |
+| 二.5 sing-box 配置运行时改写 | ✅ 已整步删除 | `de971e3` |
+| 二.6 `/etc/resolver` DNS 守护 | ✅ 已实现，默认关闭（hosts 模式不变）；需真机验证 | `0a0ef88` |
+| 二.7 测试入口 + CI | ✅ `tests/run.sh` + GitHub Actions | `a959cf7` |
+| 二.1 单一入口 + 通道模块 | ⏸ 留到真机验证之后（理由见下） | — |
+| 二.2 模块拆分、显式快照、主进程看护、`status` / `stop` | ⏸ 未动 | — |
+| 二.3 按 TTL 安排域名解析 | ⏸ 未动（现在每轮一次 dig，开销已很小） | — |
+| 二.5 状态目录挪出 `/tmp` | ⏸ 未动（涉及旧目录迁移） | — |
+
+顺带修掉的两个原计划没写到的问题：
+
+- **`exec 99<&- 2>/dev/null` 会把 stderr 永久指向 `/dev/null`**——`exec` 后面只跟重
+  定向时它们对 shell 本身永久生效。后果是监听进程每重启一次，守护的错误输出就永远
+  消失。之前观察到的"守护静默退出"其实是这个（输出被吞，进程一直活着）。已修复并
+  有回归测试（`ccc5e80`）。
+- **bash 3.2 + `set -u` 下展开空数组报 unbound variable**——守护子 shell 继承主脚本
+  的 `set -euo pipefail`，空配置会直接杀死守护轮。所有配置数组循环已加固（`91a89bc`，
+  测试抓到）。
+
+**为什么单一入口大重构（二.1 / 二.2）留到验证之后**：它要重写的 `cleanup()`、step 0
+和生命周期恰恰是唯一没有测试覆盖的部分，而这套脚本明早就要用来连真实的 VPN。在没
+有真机验证网的情况下重写生命周期，风险收益不成比例。
+
+### 明早手工验证清单
+
+按顺序做；每步都写明了应该看到什么。全部做完约 15 分钟（第 8 步可选）。
+
+| # | 操作 | 应该看到 | 对应提交 |
+|---|---|---|---|
+| 1 | `sudo bash ./multiple-vpn-coexisting-brook.sh`（不带参数），记下启动打印的 PID，另开终端 `sudo kill <PID>` | **立即**打印 cleanup 日志并退出；`route` 表和 `/etc/hosts` 无残留（Ctrl+C 路径顺带也就验了） | `e00c7d2` |
+| 2 | 脚本 1 运行中，另开终端 `sudo bash ./multiple-vpn-coexisting-tailscale.sh` | 立刻拒绝并提示 brook 正在运行；反过来（先 tailscale 后 brook）也一样 | `f9ddeaf` |
+| 3 | 脚本运行中且任一 VPN 已连：`tail -f /tmp/aws-vpn-proxy/route_guard.log`，然后故意 `sudo route -n add -host <某受保护条目的IP> -interface lo0` | **约 1 秒内**出现 `🔄 Repaired protected route: <IP> ... -> <正确接口>`（原来最多等 5 秒；空闲时日志安静，兜底轮询 30 秒一轮且无输出） | `ccc5e80` |
+| 4 | GP 连接后：`route -n get <GP 内网域名的 IP>` | 接口 = GP 的 utun（修复前该条目永远不会被钉上）；脚本退出日志里有 `Deleted protected route ... (recorded)`；`/tmp/aws-vpn-proxy/protected_routes.pinned` 在运行期间存在 | `91a89bc` |
+| 5 | `sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn`，连 AWS VPN，`tail -f /tmp/aws-vpn-proxy/endpoint_guard.log` | 客户端每次 (re)connect 抢走 endpoint 路由后**约 1 秒内**出现 `Pinned endpoint route`（原来最多 2 秒；观察 SSO 登录是否稳定） | `ccc5e80` |
+| 6 | 第 5 步启动前后对比 `sing-box-aws-vpn.json` 的 mtime 和内容 | 文件不再被改写（`.orig` 也不再更新）；sing-box 正常启动、VPN 正常连。若异常：把 `ip_cidr` 规则从模板加回即可回退（旧规则无害） | `de971e3` |
+| 7 | `cat /tmp/aws-vpn-proxy/endpoint_ips.known` | 每行 `<ip> <epoch时间戳>`；连跑几天后不再被解析的旧 IP 会消失（默认 7 天过期） | `52a8617` |
+| 8 | 可选：`config.sh` 加一行 `GP_DNS_GUARD_MODE="resolver"` 重启；GP 连接后看 `/etc/resolver/<内部域名>` 文件，用 `dscacheutil -q host -a name <该域下任意主机名>` 验证解析 | 文件存在、解析正常（整域生效，不再限于列出的主机名）；GP 断开后文件消失。任何不对劲：删掉那一行即回退 hosts 模式 | `0a0ef88` |
+| 9 | push 之后看 GitHub Actions | macos runner 上 shellcheck + 全部测试绿（CI 无法本地验证；第一次可能要在仓库设置里启用 Actions） | `a959cf7` |
+
 ## 总评
 
 核心设计不需要动。
