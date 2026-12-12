@@ -222,6 +222,19 @@ t 0 "IP not covered → fall back to the role interface" pinned_uncovered_falls_
 t 0 "empty nb_if → fall back to the role interface"   pinned_no_nb_falls_back
 
 echo ""
+echo "== Interface detection =="
+# The CLI's watchdog runs inside $(...) here, as it does on every guard round: a
+# watchdog holding that pipe open made the caller wait out the whole
+# NETBIRD_CLI_TIMEOUT after the CLI had already answered
+watchdog_does_not_stall() (
+  local nb t0=$SECONDS
+  NETBIRD_CLI_TIMEOUT=5
+  nb=$(detect_netbird_if)
+  [ $(( SECONDS - t0 )) -lt 3 ]
+)
+t 0 "answered CLI returns at once (no watchdog stall)"      watchdog_does_not_stall
+
+echo ""
 echo "== Missing config.sh → explicit error =="
 missing_config_errors() (
   export COEXISTING_CONFIG="$TMP_DIR/config-does-not-exist.sh"

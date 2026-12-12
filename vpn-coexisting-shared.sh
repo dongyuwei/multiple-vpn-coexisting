@@ -179,7 +179,11 @@ _netbird_cli_to_file() {
   local outfile="$1" secs="$2"; shift 2
   ( "$@" > "$outfile" 2>/dev/null ) &
   local pid=$! killer rc=0
-  ( sleep "$secs" && kill "$pid" 2>/dev/null ) &
+  # The watchdog must not keep the caller's stdout: inside a $(...) it would hold
+  # that pipe open, and the sleep it leaves behind after being cancelled below made
+  # every caller wait out the full timeout — NETBIRD_CLI_TIMEOUT seconds per guard
+  # round
+  ( sleep "$secs" && kill "$pid" 2>/dev/null ) >/dev/null 2>&1 &
   killer=$!
   wait "$pid" 2>/dev/null || rc=$?
   kill "$killer" 2>/dev/null || true
