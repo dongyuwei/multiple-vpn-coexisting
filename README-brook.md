@@ -400,6 +400,22 @@ queried; the daemon just re-checks the interface.
   resolves it dynamically and the `/etc/hosts` write is **skipped**
 - Marker block format: `# --- aws-vpn-proxy hosts begin/end ---`, for easy identification and cleanup
 
+### Resolver mode (`GP_DNS_GUARD_MODE=resolver`)
+
+Instead of writing resolved addresses into `/etc/hosts`, the guard can drop a
+per-domain file into `/etc/resolver` (e.g. `/etc/resolver/example.corp`) naming GP's
+DNS servers. The system resolver then sends every query under that domain to GP
+directly (`man 5 resolver`):
+
+- every host under the domain works, not only the ones listed in `GP_INTERNAL_DOMAINS`
+- TTLs are honoured and there is nothing to refresh: the guard only creates the files
+  when GP connects and removes them when GP drops (and on exit)
+- the script itself makes no DNS queries in this mode — the resolver does the asking
+
+This path is younger than the hosts mechanism: try it once with a real GP connection
+before relying on it. The netbird rule carries over unchanged — a domain within
+netbird's route scope gets no file, so netbird DNS keeps answering it.
+
 ## File inventory
 
 | File | Purpose |

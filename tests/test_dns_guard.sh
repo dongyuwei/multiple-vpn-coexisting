@@ -399,5 +399,74 @@ survives_set_e() (
 t 0 "GP down, AWS up and GP up: nothing kills the shell" survives_set_e
 
 echo ""
+echo "== resolver mode (GP_DNS_GUARD_MODE=resolver): /etc/resolver files instead of hosts =="
+# In this mode the guard never resolves anything itself: it drops one file per
+# internal domain naming GP's DNS servers, and the system resolver does the asking
+RESOLVER_DIR="$TMP_DIR/resolver"
+RESOLVER_LIST_FILE="$TMP_DIR/state/resolver_files.list"
+mkdir -p "$RESOLVER_DIR"
+: > "$DIG_CALLS"     # earlier sections dug in hosts mode; the resolver section counts from zero
+
+resolver_round() { # resolver_round <ifaces> <routed if> [aws unit] → "rc=<n>" of one update_hosts call
+  (
+    GP_DNS_GUARD_MODE=resolver
+    IFACES="$1"; ROUTE_IF="$2"
+    set_vpn_clients "${3:-}"
+    local rc=0
+    update_hosts >/dev/null 2>&1 || rc=$?
+    echo "rc=$rc"
+  )
+}
+
+managed_files() { # the managed files as "<domain>:<nameserver space...>" in glob order
+  local f d=""
+  for f in "$RESOLVER_DIR"/*; do
+    [ -f "$f" ] || continue
+    d="$d$(basename "$f"):$(grep '^nameserver ' "$f" 2>/dev/null | tr '\n' ' ')"
+  done
+  printf '%s' "$d"
+}
+
+printf '127.0.0.1\tlocalhost\n' > "$HOSTS_FILE"
+cp "$HOSTS_FILE" "$TMP_DIR/hosts.resolver-base"
+
+t 0 "GP not connected, no files: nothing to do, rc=1, hosts untouched" \
+  holds '[ "$(resolver_round "" en0)" = rc=1 ] && [ -z "$(managed_files)" ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.resolver-base"'
+
+t 0 "GP connected: one file per internal domain (even one the script cannot resolve itself), rc=0" \
+  holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(managed_files)" = "offline.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 wiki.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+t 0 "the files carry the marker, name every GP DNS server, and no DNS query was made" \
+  holds '[ "$(head -1 "$RESOLVER_DIR/portal.example.corp")" = "# managed by multiple-vpn-coexisting (GP internal domains)" ] && [ "$(grep -c "^nameserver " "$RESOLVER_DIR/wiki.example.corp")" = 2 ] && [ ! -s "$DIG_CALLS" ]'
+
+t 0 "same content on the next round: nothing rewritten, rc=1" \
+  holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=1 ]'
+
+shrink_domains() ( # a domain dropped from the config: its file must go, rc=0
+  GP_DNS_GUARD_MODE=resolver
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3
+  set_vpn_clients ""
+  GP_INTERNAL_DOMAINS=("portal.example.corp")
+  local rc=0
+  update_hosts >/dev/null 2>&1 || rc=$?
+  echo "$rc $(managed_files)"
+)
+t 0 "a domain dropped from the config loses its file, rc=0" \
+  holds '[ "$(shrink_domains)" = "0 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+t 0 "GP disconnects: the remaining files are removed again, rc=2" \
+  holds '[ "$(resolver_round "" en0)" = rc=2 ] && [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
+
+t 0 "GP reconnects: they come back, rc=0" \
+  holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(managed_files)" != "" ]'
+
+t 0 "coexisting_cleanup removes the managed files too" \
+  holds 'coexisting_cleanup >/dev/null 2>&1; [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
+
+GP_DNS_GUARD_MODE=hosts
+t 0 "back in hosts mode the marker block is written again (the mode is a per-call switch)" \
+  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=0 ] && grep -qF "$HOSTS_MARKER_BEGIN" "$HOSTS_FILE"'
+
+echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

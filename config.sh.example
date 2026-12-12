@@ -33,6 +33,15 @@ GP_INTERNAL_DOMAINS=(
   "portal-qa.example.corp"
 )
 
+# ===== How the DNS guard makes these domains resolvable =====
+# "hosts" (default): resolve via GP's DNS and write the answers into /etc/hosts
+#   (inside a marker block; refreshed on every change, removed when GP disconnects)
+# "resolver": drop per-domain files into /etc/resolver naming GP's DNS servers, so
+#   the system resolver asks GP directly — every name under the domain works, TTLs
+#   are honoured, nothing needs refreshing. Younger mechanism: try it once with a
+#   real GP connection before relying on it.
+#GP_DNS_GUARD_MODE="resolver"
+
 # ===== GP interface IP subnet fingerprint (fallback probe in detect_gp_if) =====
 # An ERE regex for the IP prefix GP assigns to this machine (e.g. GP-assigned IPs start
 # with 172.16.); leave empty to disable the fingerprint fallback and rely only on GP DNS

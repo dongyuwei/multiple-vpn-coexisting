@@ -23,6 +23,7 @@
 #   coexisting_cleanup                - generic cleanup in cleanup() (stop daemons/hosts/protected routes/lock)
 #   start_route_guard                 - start the route guard daemon
 #   start_dns_guard                   - start the DNS guard daemon
+#   clean_resolver_files              - remove the managed /etc/resolver files (resolver mode)
 #   wait_route_event                  - wait for a change of the routing table (or a timeout)
 #   show_coexisting_status            - show VPN interface/protected route/domain status
 #   detect_netbird_if                 - detect the NetBird interface (empty if not installed/connected)
@@ -62,6 +63,7 @@ source "$COEXISTING_CONFIG"
 : "${ROUTE_GUARD_PID_FILE:=$STATE_DIR/route_guard.pid}"
 : "${DNS_GUARD_PID_FILE:=$STATE_DIR/dns_guard.pid}"
 : "${LOCK_DIR:=$STATE_DIR/run.lock}"
+: "${RESOLVER_LIST_FILE:=$STATE_DIR/resolver_files.list}"
 
 # ===== Shared configuration =====
 # User network config (PINNED_PROTECTED_ROUTES / GP_DNS_SERVERS / GP_INTERNAL_DOMAINS /
@@ -74,6 +76,17 @@ HOSTS_MARKER_BEGIN="# --- aws-vpn-proxy hosts begin ---"
 HOSTS_MARKER_END="# --- aws-vpn-proxy hosts end ---"
 # The hosts file the DNS guard maintains; overridable so the tests never touch the real one
 : "${HOSTS_FILE:=/etc/hosts}"
+
+# How the DNS guard makes GP's internal domains resolvable (see update_hosts):
+#   hosts    (default) resolve via GP's DNS and write the answers into /etc/hosts
+#   resolver drop per-domain files into /etc/resolver so the system resolver asks
+#            GP's DNS directly; younger mechanism, verify it once on a real GP
+#            connection before relying on it
+GP_DNS_GUARD_MODE="${GP_DNS_GUARD_MODE:-hosts}"
+# Where the per-domain resolver files live (resolver mode); overridable for the tests
+: "${RESOLVER_DIR:=/etc/resolver}"
+# Every managed resolver file starts with this line; only such files are ever removed
+RESOLVER_MARKER="# managed by multiple-vpn-coexisting (GP internal domains)"
 
 # ===== Guard cadence =====
 # Every guard waits for a change of the routing table (wait_route_event) and
@@ -681,15 +694,28 @@ _hosts_block_present() {
   grep -qF "$HOSTS_MARKER_BEGIN" "$HOSTS_FILE" 2>/dev/null
 }
 
-# Resolve internal domains via GP's DNS and update /etc/hosts — but only while GP is
-# really connected. With GP down there is nothing to resolve, and entries written
+# Resolve internal domains via GP's DNS and keep them resolvable — but only while GP
+# is really connected. With GP down there is nothing to resolve, and answers written
 # earlier would keep overriding the system resolver (and NetBird's DNS) for domains
-# this script has no business answering for any more
-# Returns 0 = /etc/hosts was updated (the caller should flush the DNS cache)
-# Returns 2 = the entries were removed because GP is not connected (flush as well)
+# this script has no business answering for any more.
+# Two modes (GP_DNS_GUARD_MODE, see the configuration block near the top):
+#   hosts    (default) write the answers into /etc/hosts, inside the marker block
+#   resolver drop a per-domain file into /etc/resolver naming GP's DNS servers; the
+#            system resolver then asks GP directly, so every name under the domain is
+#            covered, TTLs are honoured and there is nothing to refresh
+# Returns 0 = something was written (the caller should flush the DNS cache)
+# Returns 2 = it was removed because GP is not connected (flush as well)
 # Returns 1 = nothing changed (GP not connected and nothing to remove / all resolutions
 #            failed / content unchanged)
 update_hosts() {
+  if [ "$GP_DNS_GUARD_MODE" = resolver ]; then
+    _update_resolver_files
+  else
+    _update_hosts_file
+  fi
+}
+
+_update_hosts_file() {
   local gp_if nb_if
   gp_if=$(detect_gp_if || true)
   if [ -z "$gp_if" ] || ! ifconfig "$gp_if" >/dev/null 2>&1; then
@@ -731,6 +757,90 @@ update_hosts() {
   printf "$entries" >> "$HOSTS_FILE"
   printf "%s\n" "$HOSTS_MARKER_END" >> "$HOSTS_FILE"
   return 0
+}
+
+# The resolver files this script manages carry the marker on their first line; only
+# such files are ever removed
+_resolver_file_is_ours() {
+  grep -qF "$RESOLVER_MARKER" "$1" 2>/dev/null
+}
+
+# True while at least one managed resolver file exists — leftovers from an older run
+# included, they carry the marker too
+_resolver_ours_present() {
+  local f
+  [ -d "$RESOLVER_DIR" ] || return 1
+  for f in "$RESOLVER_DIR"/*; do
+    [ -f "$f" ] || continue
+    _resolver_file_is_ours "$f" && return 0
+  done
+  return 1
+}
+
+# Remove every managed resolver file: the ones on the recorded list, plus every
+# configured domain whose file carries the marker (an older run's list may be lost)
+clean_resolver_files() {
+  local f removed=0
+  for f in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null) "${GP_INTERNAL_DOMAINS[@]}"; do
+    case "$f" in ""|*/*) continue ;; esac
+    [ -f "$RESOLVER_DIR/$f" ] || continue
+    _resolver_file_is_ours "$RESOLVER_DIR/$f" || continue
+    rm -f "$RESOLVER_DIR/$f" && removed=1
+  done
+  rm -f "$RESOLVER_LIST_FILE"
+  [ "$removed" = 1 ] && ok "Removed the managed GP resolver files from $RESOLVER_DIR"
+  return 0
+}
+
+_update_resolver_files() {
+  local gp_if nb_if domain ns file tmp want want_list=" " recorded changed=0
+  gp_if=$(detect_gp_if || true)
+  if [ -z "$gp_if" ] || ! ifconfig "$gp_if" >/dev/null 2>&1; then
+    _resolver_ours_present && { clean_resolver_files; return 2; }
+    return 1
+  fi
+  # When NetBird is connected, domains covered by its route scope are left to netbird
+  # DNS for dynamic resolution; a resolver file would bypass netbird the same way a
+  # static /etc/hosts entry would
+  nb_if=$(detect_netbird_if || true)
+  if [ -n "$nb_if" ]; then
+    _netbird_refresh_scope_cache || true
+  fi
+  for domain in "${GP_INTERNAL_DOMAINS[@]}"; do
+    # the domain is the file name: nothing path-like belongs in it
+    case "$domain" in ""|*/*|.*)
+      warn "DNS guard: not a usable resolver domain: $domain"
+      continue ;;
+    esac
+    if [ -n "$nb_if" ] && _netbird_domain_in_scope "$domain"; then
+      continue
+    fi
+    want_list="$want_list$domain "
+    want="$RESOLVER_MARKER"
+    for ns in "${GP_DNS_SERVERS[@]}"; do
+      want="$want
+nameserver $ns"
+    done
+    file="$RESOLVER_DIR/$domain"
+    # unchanged: nothing to write
+    [ -f "$file" ] && [ "$(cat "$file" 2>/dev/null)" = "$want" ] && continue
+    mkdir -p "$RESOLVER_DIR" 2>/dev/null || { err "DNS guard: cannot create $RESOLVER_DIR"; return 1; }
+    tmp="$file.$$.tmp"
+    printf '%s\n' "$want" > "$tmp" || { rm -f "$tmp"; return 1; }
+    mv -f "$tmp" "$file" || { rm -f "$tmp"; return 1; }
+    changed=1
+  done
+  # files from earlier rounds (or an older run) that are no longer wanted would keep
+  # steering their domain's queries at GP's DNS
+  for recorded in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null); do
+    case "$want_list" in *" $recorded "*) continue ;; esac
+    if [ -f "$RESOLVER_DIR/$recorded" ] && _resolver_file_is_ours "$RESOLVER_DIR/$recorded"; then
+      rm -f "$RESOLVER_DIR/$recorded" && changed=1
+    fi
+  done
+  printf '%s\n' $want_list > "$RESOLVER_LIST_FILE" 2>/dev/null || true
+  [ "$changed" = 1 ] && return 0
+  return 1
 }
 
 # ===== Generic utilities =====
@@ -788,6 +898,7 @@ coexisting_step0_cleanup() {
   kill_from_pidfile "$ROUTE_GUARD_PID_FILE" "route guard daemon"
   kill_from_pidfile "$DNS_GUARD_PID_FILE" "DNS guard daemon"
   clean_hosts
+  clean_resolver_files
   delete_protected_routes
 }
 
@@ -1001,8 +1112,9 @@ coexisting_cleanup() {
     fi
     rm -f "$DNS_GUARD_PID_FILE"
   fi
-  # Remove dynamic entries from /etc/hosts
+  # Remove dynamic entries from /etc/hosts, and the managed resolver files if any
   clean_hosts
+  clean_resolver_files
   # Delete protected routes
   delete_protected_routes
   # Release the run lock
