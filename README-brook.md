@@ -401,6 +401,7 @@ GP_INTERNAL_DOMAINS=(
 | `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
+| `./tests/test_endpoint_guard.sh` | unit tests for the endpoint + brook-bypass route guard of this script (mocked `route`/`netstat`/`lsof`/`curl`, every scenario under `set -euo pipefail` like the real guard subshell; no root, no system changes), run with `bash tests/test_endpoint_guard.sh` |
 | `./multiple-vpn-coexisting-brook.sh` | one-command startup script (brook + sing-box proxy scheme; dynamic IP resolution + config generation + route addition + route guard + DNS guard + run lock + trap cleanup) |
 | `/tmp/aws-vpn-proxy/` | runtime state directory (PID files, logs, resolved IPs, run lock) |
 
@@ -420,6 +421,12 @@ GP_INTERNAL_DOMAINS=(
   the VPN disconnected the script leaves no static route behind — making this
   automatic; before the guard existed this exact push caused a
   connect/drop cycle every ~25 s
+- **Cost of the guards**: the endpoint guard takes one routing-table snapshot per round
+  and answers every lookup from it in the shell, asking `lsof` for brook's upstream
+  peers only every `BROOK_LEARN_INTERVAL` seconds (default 15) — measured at about
+  1-1.5 % of one core. Endpoint discovery stops at the first request that fails or
+  times out, so a degraded brook channel delays the route guard by one timeout (6 s)
+  per cycle instead of five
 - **`kill -9` cannot clean up routes**: SIGKILL doesn't fire the trap. But step 0 of the
   next startup clears leftovers, so it's safe
 - **Multi-VPN subnet conflicts**: GP may push subnets that conflict with RDS/Tencent

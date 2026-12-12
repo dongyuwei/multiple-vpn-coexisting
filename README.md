@@ -77,6 +77,7 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, run lock |
 | `config.sh.example` | template for `config.sh` — your private network config (gitignored, never committed) |
 | `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
+| `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
 
 ## Documentation
 
@@ -161,6 +162,7 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 | `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、运行锁 |
 | `config.sh.example` | `config.sh` 的模板——你的私有网络配置（gitignore，不入库） |
 | `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
+| `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |
 
 ## 文档
 

@@ -43,6 +43,11 @@ ENDPOINT_REFRESH_INTERVAL="${ENDPOINT_REFRESH_INTERVAL:-120}"
 # far below the OpenVPN ping-restart window (pushed as 20 s) — the client steals the
 # route on EVERY (re)connect, and a slow response kills the tunnel
 ENDPOINT_REPIN_INTERVAL="${ENDPOINT_REPIN_INTERVAL:-2}"
+# How often (seconds) the endpoint guard asks lsof for brook's upstream peers — the one
+# expensive call in that loop; everything else is answered from a single routing-table
+# snapshot per round
+BROOK_LEARN_INTERVAL="${BROOK_LEARN_INTERVAL:-15}"
+BROOK_LAST_LEARN=-1000000  # forces learning on the guard's first round
 # VPN_BASE (the AWS VPN endpoint) lives in config.sh (auto-loaded when the shared
 # library is sourced; gitignored)
 
@@ -69,35 +74,69 @@ ENDPOINT_GUARD_PID_FILE="$STATE_DIR/endpoint_guard.pid"
 #   - dedicated endpoint guard (every ENDPOINT_REPIN_INTERVAL seconds, default 2):
 #     a cheap route-table check over the KNOWN endpoint set, purging and re-pinning
 #     anything not on $TUN_IF — ~2 s recovery outruns the 20 s ping-restart clock.
-#     Runs in its own fast subshell: the shared route guard's cycle is bloated by
-#     protected-route dig timeouts and netbird probes (10-30 s), far too slow here.
+#     Runs in its own fast subshell: a round of the shared route guard takes several
+#     seconds (it probes interfaces, resolves domains and queries the netbird CLI),
+#     far too slow here.
 #   - discovery (every ENDPOINT_REFRESH_INTERVAL seconds, default 120, via the shared
-#     guard hook): resolve fresh IPs through brook and grow the known set.
+#     guard hook): resolve fresh IPs through brook and grow the known set. It stops at
+#     the first failed request, so a degraded brook channel stalls that guard for one
+#     request timeout (6 s) instead of five.
 # With sing-box's `final: brook-proxy`, a pinned route alone is sufficient — no config
 # rewrite or sing-box restart is ever needed for a new or re-stolen endpoint IP.
 KNOWN_IPS_FILE="$STATE_DIR/endpoint_ips.known"
 BYPASS_IPS_FILE="$STATE_DIR/bypass_ips"
 
-# All netstat lines carrying a route for $ip (interface column). `route -n get` is NOT
-# enough for steal detection: the client's anti-loop route (gateway-style) and ours
-# (-interface style) can COEXIST in the table, with route get showing only ours — the
-# table itself is the source of truth
-_routes_for_ip() {  # $1 = ip → prints interfaces, one per line, deduplicated
-  netstat -rn -f inet 2>/dev/null \
-    | awk -v ip="$1" '{d=$1; sub(/\/32$/, "", d)} d == ip {print $4}' | sort -u
+# The guard takes ONE snapshot of the routing table per round and answers every lookup
+# from it in pure bash. This loop runs every 2 s, and spawning netstat/awk/grep per
+# lookup, per IP instead costs 20-60 processes and 85-270 ms of CPU per round — up to
+# 13% of a core for a background script. One snapshot per round plus two lsof calls
+# every BROOK_LEARN_INTERVAL seconds stays around 1-1.5% of a core. The snapshot is also
+# what makes steal detection reliable: `route -n get` is NOT enough, because the
+# client's anti-loop route (gateway-style) and ours (-interface style) can COEXIST in
+# the table with `route get` showing only ours — the table itself is the source of truth.
+# `|| true`: the guard runs under set -e; a failing netstat must not kill it
+_route_table_refresh() { ROUTE_TABLE=$(netstat -rn -f inet 2>/dev/null) || true; }
+
+# For destination $1 (an IP, or a CIDR such as 0/1), fill from the round's snapshot:
+#   ROUTE_ROWS    every distinct "<iface>|<gw>" row carrying it, "|"-delimited (an
+#                 interface route's "link#N" gateway → "-"), e.g. "|en0|192.0.2.1|"
+#   ROUTE_IFACES  every distinct interface carrying it, e.g. "|en0|"
+# Both are just "|" when the destination has no row of its own (the default route applies)
+_route_scan() {
+  local dest gw flags iface row
+  [ -n "${ROUTE_TABLE:-}" ] || _route_table_refresh
+  ROUTE_ROWS="|"; ROUTE_IFACES="|"  # "|" alone = no row of its own
+  while read -r dest gw flags iface _; do
+    [ "${dest%/32}" = "$1" ] || continue
+    case "$gw" in link#*) gw="-" ;; esac
+    row="$iface|$gw"
+    case "$ROUTE_ROWS" in *"|${row}|"*) ;; *) ROUTE_ROWS="$ROUTE_ROWS$row|" ;; esac
+    case "$ROUTE_IFACES" in *"|${iface}|"*) ;; *) ROUTE_IFACES="$ROUTE_IFACES$iface|" ;; esac
+  done <<< "$ROUTE_TABLE"
+  return 0
 }
 
-known_endpoint_ips() {
-  # Known set = persisted pool ∪ this session's resolved IPs (persisted across restarts)
-  cat "$KNOWN_IPS_FILE" "$RESOLVED_IPS_FILE" 2>/dev/null \
-    | sort -u | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true
+# Feed every valid, de-duplicated IP of the known set (persisted pool ∪ this session's
+# resolved IPs, one per line) to stdout — no sort/grep, this runs every round
+_known_endpoint_feed() {
+  local f ip seen="|"
+  for f in "$KNOWN_IPS_FILE" "$RESOLVED_IPS_FILE"; do
+    [ -f "$f" ] || continue
+    while IFS= read -r ip || [ -n "$ip" ]; do
+      [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+      case "$seen" in *"|$ip|"*) continue ;; esac
+      seen="$seen$ip|"
+      printf '%s\n' "$ip"
+    done < "$f"
+  done
+  return 0
 }
 
 pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
-  local ip="$1" was n ifs
-  ifs=$(_routes_for_ip "$ip")
+  local ip="$1" was n
+  _route_scan "$ip"
   # No-op only when the table carries exactly our route (no foreign duplicates)
-  [ "$ifs" = "$TUN_IF" ] && return 0
+  [ "$ROUTE_IFACES" = "|$TUN_IF|" ] && return 0
   was=$(route -n get "$ip" 2>/dev/null | awk '/interface/{print $2}' || true)
   # Purge EVERY route for this destination before pinning: the client's anti-loop entry
   # coexists with ours and `route get` may show either — only a full purge converges
@@ -113,11 +152,13 @@ pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
 }
 
 repin_endpoint_routes() {
-  local ip
+  local ip ips
+  ips=$(_known_endpoint_feed)
+  # The empty-list guard matters: a here-string always yields one (empty) line
   while IFS= read -r ip; do
     [ -n "$ip" ] || continue
     pin_endpoint_route "$ip"
-  done < <(known_endpoint_ips)
+  done <<< "$ips"
   return 0
 }
 
@@ -143,58 +184,79 @@ repin_endpoint_routes() {
 # State file (bypass_ips): one line per known upstream IP —
 #   "<ip> <iface>|<gw>|<ifaddr>"  pinned, on that exact physical path
 #   "<ip> -"                      known, not pinned
-_default_path() {  # prints "<iface> <gateway|->" (an interface route's "link#N" gateway → "-")
-  route -n get default 2>/dev/null \
-    | awk '/interface/{ifc=$2} /gateway/{gw=$2} END {if (gw ~ /^link#/) gw="-"; if (ifc != "") printf "%s %s\n", ifc, (gw != "" ? gw : "-")}'
+_default_path() {  # sets DEFAULT_IFC / DEFAULT_GW ("-" for an interface route's "link#N")
+  local k v
+  DEFAULT_IFC=""; DEFAULT_GW="-"
+  while read -r k v; do
+    case "$k" in
+      gateway:)   case "$v" in link#*) DEFAULT_GW="-" ;; *) DEFAULT_GW="${v:--}" ;; esac ;;
+      interface:) DEFAULT_IFC="$v" ;;
+    esac
+  done < <(route -n get default 2>/dev/null)
+  [ -n "$DEFAULT_IFC" ]
 }
 
-_ifaddr4() {  # $1 = iface → its first IPv4 address (empty if none)
-  ifconfig "$1" 2>/dev/null | awk '/inet /{print $2; exit}'
+_ifaddr4() {  # $1 = iface → prints its first IPv4 address (empty if none)
+  local k v
+  while read -r k v _; do
+    [ "$k" = "inet" ] && { printf '%s' "$v"; return 0; }
+  done < <(ifconfig "$1" 2>/dev/null)
+  return 0
 }
 
 _def1_active() {  # true while redirect-gateway def1 style routes (0/1 + 128.0/1) are installed
-  netstat -rn -f inet 2>/dev/null | awk '$1 == "0/1" || $1 == "128.0/1" {f=1} END {exit !f}'
+  _route_scan "0/1"
+  [ "$ROUTE_ROWS" != "|" ] && return 0
+  _route_scan "128.0/1"
+  [ "$ROUTE_ROWS" != "|" ]
 }
 
-_route_paths_for_ip() {  # $1 = ip → one "<iface>|<gateway>" per table row (link# → "-")
-  netstat -rn -f inet 2>/dev/null \
-    | awk -v ip="$1" '{d=$1; sub(/\/32$/, "", d)} d == ip {g=$2; if (g ~ /^link#/) g="-"; print $4 "|" g}' \
-    | sort -u
+_bypass_key() {  # sets BYPASS_KEY "<iface>|<gw>|<ifaddr>": identity of the physical path RIGHT NOW
+  _default_path || return 1
+  BYPASS_KEY="$DEFAULT_IFC|$DEFAULT_GW|$(_ifaddr4 "$DEFAULT_IFC")"
 }
 
-_bypass_key() {  # identity of the physical path RIGHT NOW: "<iface>|<gw>|<iface addr>"
-  local path ifc gw
-  path=$(_default_path) || return 1
-  ifc="${path%% *}"; gw="${path#* }"
-  [ -n "$ifc" ] || return 1
-  printf '%s|%s|%s' "$ifc" "$gw" "$(_ifaddr4 "$ifc")"
+_bypass_has() {  # true if $1 is already a known upstream IP
+  local ip
+  [ -f "$BYPASS_IPS_FILE" ] || return 1
+  while read -r ip _; do
+    [ "$ip" = "$1" ] && return 0
+  done < "$BYPASS_IPS_FILE"
+  return 1
 }
 
 _bypass_record() {  # $1 = ip, $2 = key ("-" = known but not pinned); rewrites that line
   local tmp="$BYPASS_IPS_FILE.$$"
-  awk -v ip="$1" '$1 != ip' "$BYPASS_IPS_FILE" 2>/dev/null > "$tmp"
+  awk -v ip="$1" '$1 != ip' "$BYPASS_IPS_FILE" 2>/dev/null > "$tmp" || true
   echo "$1 $2" >> "$tmp"
   mv -f "$tmp" "$BYPASS_IPS_FILE" 2>/dev/null || rm -f "$tmp"
 }
 
 brook_peer_ips() {  # established remote peers of whatever listens on the brook socks5 port
-  local pid line remote rip
+  local pid f1 f2 f3 f4 f5 f6 f7 f8 line remote rip seen="|"
   for pid in $(lsof -nP -iTCP:1080 -sTCP:LISTEN -t 2>/dev/null); do
-    while IFS= read -r line; do
-      line="${line%% (*}"
+    while read -r f1 f2 f3 f4 f5 f6 f7 f8 line; do
+      line="${line%%(*}"
       remote="${line#*->}"
-      [ "$remote" = "$line" ] && continue
+      [ "$remote" != "$line" ] || continue
       rip="${remote%%:*}"
-      echo "$rip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+      [[ "$rip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
       case "$rip" in 127.*) continue ;; esac
-      echo "$rip"
-    done < <(lsof -nP -a -p "$pid" -iTCP -sTCP:ESTABLISHED 2>/dev/null | awk 'NR>1 {print $9}')
-  done | sort -u
+      case "$seen" in *"|$rip|"*) continue ;; esac
+      seen="$seen$rip|"
+      printf '%s\n' "$rip"
+    done < <(lsof -nP -a -p "$pid" -iTCP -sTCP:ESTABLISHED 2>/dev/null)
+  done
+  return 0
 }
 
 # Drop every pin we own: used when nothing captures the upstream any more
 _release_bypass_pins() {
   local ip key n
+  # Nothing learned yet is the normal state right after startup (brook may hold no
+  # upstream socket at that moment); without this check every round would log a failed
+  # redirection until something is learned
+  [ -s "$BYPASS_IPS_FILE" ] || return 0
   while read -r ip key; do
     [ -n "$ip" ] && [ "$key" != "-" ] || continue
     n=0
@@ -208,41 +270,43 @@ _release_bypass_pins() {
 }
 
 repin_bypass_routes() {
-  local ip peers key path ifc gw recorded paths n
-  # Keep learning brook's upstream peers even when nothing needs pinning yet, so the
-  # IP is already known by the time a full tunnel appears (a dial made during the
-  # capture hangs and never shows up as an established socket)
-  peers=$(brook_peer_ips)
-  while IFS= read -r ip; do
-    [ -n "$ip" ] || continue
-    awk -v ip="$ip" '$1 == ip {f=1} END {exit !f}' "$BYPASS_IPS_FILE" 2>/dev/null \
-      || echo "$ip -" >> "$BYPASS_IPS_FILE"
-  done <<< "$peers"
-  if ! _def1_active; then
+  local ip recorded captured was n
+  _def1_active && captured=0 || captured=1
+  # Learn brook's upstream peers at a slow cadence: lsof is by far the most expensive
+  # call in this loop (it walks every process's sockets). Learning also happens while
+  # nothing captures the upstream, so the IP is already known by the time a full tunnel
+  # appears (a dial made during the capture hangs and is never observed). While a tunnel
+  # IS up and nothing is known yet, learn every round.
+  if [ $(( SECONDS - BROOK_LAST_LEARN )) -ge "$BROOK_LEARN_INTERVAL" ] \
+     || { [ "$captured" -eq 0 ] && [ ! -s "$BYPASS_IPS_FILE" ]; }; then
+    BROOK_LAST_LEARN=$SECONDS
+    while IFS= read -r ip; do
+      _bypass_has "$ip" || echo "$ip -" >> "$BYPASS_IPS_FILE"
+    done < <(brook_peer_ips)
+  fi
+  if [ "$captured" -ne 0 ]; then
     _release_bypass_pins
     return 0
   fi
-  key=$(_bypass_key) || return 0
-  ifc="${key%%|*}"
-  path="${key#*|}"; gw="${path%%|*}"
+  _bypass_key || return 0
+  [ -s "$BYPASS_IPS_FILE" ] || return 0  # nothing known yet (see _release_bypass_pins)
   while read -r ip recorded; do
     [ -n "$ip" ] || continue
-    paths=$(_route_paths_for_ip "$ip")
+    _route_scan "$ip"
     # Fresh = exactly one row, on this very path, pinned on the path as it is NOW
-    if [ -n "$paths" ] && [ "$recorded" = "$key" ] && [ "$paths" = "$ifc|$gw" ]; then
-      continue
-    fi
+    [ "$ROUTE_ROWS" = "|$DEFAULT_IFC|$DEFAULT_GW|" ] && [ "$recorded" = "$BYPASS_KEY" ] && continue
+    was="${ROUTE_ROWS#|}"; was="${was%|}"
     n=0
     while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
       n=$((n + 1))
     done
-    if [ "$gw" = "-" ]; then
-      route -n add -host "$ip" -interface "$ifc" 2>/dev/null || continue
+    if [ "$DEFAULT_GW" = "-" ]; then
+      route -n add -host "$ip" -interface "$DEFAULT_IFC" 2>/dev/null || continue
     else
-      route -n add -host "$ip" "$gw" 2>/dev/null || continue
+      route -n add -host "$ip" "$DEFAULT_GW" 2>/dev/null || continue
     fi
-    _bypass_record "$ip" "$key"
-    echo "[$(date +%H:%M:%S)] 🔄 Pinned brook bypass: $ip -> ${gw} (${ifc}) (was: ${paths:-default})"
+    _bypass_record "$ip" "$BYPASS_KEY"
+    echo "[$(date +%H:%M:%S)] 🔄 Pinned brook bypass: $ip -> ${DEFAULT_GW} (${DEFAULT_IFC}) (was: ${was:-default})"
   done < "$BYPASS_IPS_FILE"
   return 0
 }
@@ -263,10 +327,12 @@ delete_bypass_routes() {
   rm -f "$BYPASS_IPS_FILE"
 }
 
-# Dedicated fast guard: only cheap route/netstat/lsof lookups — no DNS or netbird calls
+# Dedicated fast guard: one routing-table snapshot per round, then pure-bash matching
+# (plus lsof every BROOK_LEARN_INTERVAL seconds) — no DNS or netbird calls
 start_endpoint_guard() {
   (
     while true; do
+      _route_table_refresh
       repin_endpoint_routes
       repin_bypass_routes
       sleep "$ENDPOINT_REPIN_INTERVAL"
@@ -285,12 +351,19 @@ discover_endpoint_ips() {
     return 0
   fi
   echo "$now" > "$stamp" 2>/dev/null || true
-  # Resolve a few random-prefix hostnames through brook, like step 1 does
+  # Not the endpoint guard's loop: a routing-table snapshot left in this shell by an
+  # earlier run would be ENDPOINT_REFRESH_INTERVAL seconds old — take a fresh one
+  ROUTE_TABLE=""
+  # Resolve a few random-prefix hostnames through brook, like step 1 does.
+  # Stop at the first request that fails or times out: this runs inside the shared route
+  # guard's loop, and five 6 s timeouts in a row would stall that guard for 30 s out of
+  # every 120 — exactly when the brook channel is degraded. A reply without a usable A
+  # record is a different case: lookups keep going, only the request is known to work
   for i in 1 2 3 4 5; do
     prefix=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
     host="${prefix}.${VPN_BASE}"
-    ip=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${host}&type=A" \
-      | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('Answer') or [{}])[0].get('data',''))" 2>/dev/null || true)
+    answer=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null) || break
+    ip=$(printf '%s' "$answer" | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('Answer') or [{}])[0].get('data',''))" 2>/dev/null || true)
     echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
     pin_endpoint_route "$ip"
   done
@@ -439,7 +512,7 @@ if $PROXY_FOR_AWS_VPN; then
 
   ok "Resolved $IP_COUNT endpoint IP(s):"
   for ip in $UNIQUE_IPS; do echo "   - $ip"; done
-  # Seed the persistent known-endpoint pool (survives restarts; feeds the 5 s repin loop)
+  # Seed the persistent known-endpoint pool (survives restarts; feeds the endpoint guard)
   for ip in $UNIQUE_IPS; do
     grep -qx "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
   done
