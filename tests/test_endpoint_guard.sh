@@ -48,7 +48,7 @@ survived() { echo "SURVIVED  $1" >> "$RESULTS"; }
 
 # ===== Load the guard functions =====
 
-GUARD_FUNCTIONS="_route_table_refresh _route_scan _known_endpoint_feed pin_endpoint_route \
+GUARD_FUNCTIONS="_route_table_refresh _route_scan _known_endpoint_feed _known_touch pin_endpoint_route \
 repin_endpoint_routes _default_path _ifaddr4 _def1_active _bypass_key _bypass_has \
 _bypass_record brook_peer_ips _release_bypass_pins repin_bypass_routes \
 delete_bypass_routes discover_endpoint_ips coexisting_guard_hook"
@@ -150,6 +150,7 @@ init() { # init <scenario name>: fresh state files
   KNOWN_IPS_FILE="$STATE_DIR/endpoint_ips.known"
   BYPASS_IPS_FILE="$STATE_DIR/bypass_ips"
   BROOK_LEARN_INTERVAL=15; BROOK_LAST_LEARN=-1000000; ROUTE_TABLE=""
+  ENDPOINT_IP_TTL=604800
 }
 round() { { _route_table_refresh; repin_endpoint_routes; repin_bypass_routes; } >> "$STATE_DIR/round.log" 2>&1; }
 rows()   { printf '%s\n' "$TABLE" | awk -v ip="$1" '{d=$1; sub(/\/32$/, "", d)} d==ip'; return 0; }
@@ -357,9 +358,37 @@ $EP1  link#9  UHS  utun101"
     '[ "$(grep -c . "$NETSTAT_CALLS")" = 1 ] && [ "$ADDS" = 5 ]'
   survived s7 )
 
+# Scenario 8: the known-endpoint pool ages
+
+( set -euo pipefail; init s8; lan "$GW" "$ADDR"; BROOK_UP=0; PEERS=""
+  printf '%s %s\n' "$EP1" "$(( $(date +%s) - 5 ))" > "$KNOWN_IPS_FILE"
+  printf '%s %s\n' "$EP2" "$(( $(date +%s) - ENDPOINT_IP_TTL - 60 ))" >> "$KNOWN_IPS_FILE"
+  printf 'garbage\n%s\n' "$EP1" > "$RESOLVED_IPS_FILE"
+  round
+  check "K1 a fresh known IP is pinned, an expired one is not" \
+    '[ "$(nrows $EP1)" = 1 ] && [ "$(rows $EP1 | grep -c utun101)" = 1 ] && [ -z "$(rows $EP2)" ]'
+  D0=$ADDS; round
+  check "K2 the next round stays idle (the expired IP stays out)" \
+    '[ "$ADDS" = "$D0" ] && [ -z "$(rows $EP2)" ]'
+  printf '%s %s\n' "$EP2" 1000 > "$KNOWN_IPS_FILE"
+  rm -f "$RESOLVED_IPS_FILE"
+  _known_touch "$EP2"
+  round
+  check "K3 _known_touch refreshes the stamp: the IP is pooled again" '[ "$(nrows $EP2)" = 1 ]'
+  printf '%s %s\n' "$EP1" "$(( $(date +%s) - 5 ))" > "$KNOWN_IPS_FILE"
+  printf '%s %s\n' "$EP2" "$(( $(date +%s) - ENDPOINT_IP_TTL - 60 ))" >> "$KNOWN_IPS_FILE"
+  pin_endpoint_route() { :; }
+  VPN_BASE=example.test; ENDPOINT_REFRESH_INTERVAL=120; BROOK_SOCKS=socks5h://127.0.0.1:1080
+  PROXY_FOR_AWS_VPN=true
+  plan "ok fail fail fail fail"; rm -f "$STATE_DIR/endpoint_refresh.stamp"
+  coexisting_guard_hook
+  check "K4 discovery prunes the expired IP from the pool file, keeps the fresh one" \
+    '[ "$(grep -c "^$EP2 " "$KNOWN_IPS_FILE")" = 0 ] && [ "$(grep -c "^$EP1 " "$KNOWN_IPS_FILE")" = 1 ]'
+  survived s8 )
+
 # ===== Summary =====
 
-EXPECTED=42   # assertions in this file: fewer means a scenario subshell died on the way
+EXPECTED=46   # assertions in this file: fewer means a scenario subshell died on the way
 cat "$RESULTS"
 scenarios=$(grep -c '^SURVIVED' "$RESULTS" | tr -d ' ')
 PASS=$(grep -c '^PASS' "$RESULTS" | tr -d ' ')
@@ -370,6 +399,6 @@ if [ "$ran" -ne "$EXPECTED" ]; then
   echo "FAIL  only $ran of $EXPECTED assertions ran — a guard subshell was killed by set -e"
 fi
 echo ""
-echo "Scenarios survived: $scenarios / 7"
+echo "Scenarios survived: $scenarios / 8"
 echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

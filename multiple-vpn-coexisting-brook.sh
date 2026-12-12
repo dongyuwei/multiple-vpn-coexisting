@@ -45,6 +45,11 @@ ENDPOINT_REFRESH_INTERVAL="${ENDPOINT_REFRESH_INTERVAL:-120}"
 # OpenVPN ping-restart window (pushed as 20 s) — the client steals the route on
 # EVERY (re)connect, and a slow response kills the tunnel
 ENDPOINT_REPIN_INTERVAL="${ENDPOINT_REPIN_INTERVAL:-2}"
+# How long (seconds) a known endpoint IP stays in the pool without discovery
+# re-resolving it: AWS retires ENIs, and an expired IP is dropped from the pool and
+# unpinned, so the set (and the guard's per-round work over it) stays bounded
+# (default: 7 days)
+ENDPOINT_IP_TTL="${ENDPOINT_IP_TTL:-604800}"
 # How often (seconds) the endpoint guard asks lsof for brook's upstream peers — the one
 # expensive call in that loop; everything else is answered from a single routing-table
 # snapshot per round. Also the longest the guard goes without a round once it is woken
@@ -62,6 +67,7 @@ BROOK_LAST_LEARN=-1000000  # forces learning on the guard's first round
 
 # ===== Source the shared library (STATE_DIR must be set before sourcing) =====
 STATE_DIR="/tmp/aws-vpn-proxy"
+# shellcheck disable=SC1091  # the shared library sits next to this script
 source ./vpn-coexisting-shared.sh
 
 # ===== Proxy scheme state files =====
@@ -132,20 +138,43 @@ _route_scan() {
   return 0
 }
 
-# Feed every valid, de-duplicated IP of the known set (persisted pool ∪ this session's
-# resolved IPs, one per line) to stdout — no sort/grep, this runs every round
+# Feed every valid, de-duplicated IP of the known set to stdout — no sort/grep, this
+# runs every round. The persisted pool keeps one "<ip> <last-seen epoch>" line per IP
+# (a bare IP, written by an older version, counts as seen just now); an IP nothing
+# re-resolved within ENDPOINT_IP_TTL is out of the set. This session's resolved IPs
+# are always fresh
 _known_endpoint_feed() {
-  local f ip seen="|"
+  local f ip ts seen="|" now cutoff
+  now=$(date +%s)
+  cutoff=$(( now - ENDPOINT_IP_TTL ))
   for f in "$KNOWN_IPS_FILE" "$RESOLVED_IPS_FILE"; do
     [ -f "$f" ] || continue
-    while IFS= read -r ip || [ -n "$ip" ]; do
+    while read -r ip ts || [ -n "$ip" ]; do
       [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || continue
+      case "$ts" in ""|*[!0-9]*) ts="$now" ;; esac
+      [ "$ts" -lt "$cutoff" ] && continue
       case "$seen" in *"|$ip|"*) continue ;; esac
       seen="$seen$ip|"
       printf '%s\n' "$ip"
     done < "$f"
   done
   return 0
+}
+
+# Record $1 in the persisted pool as seen just now: add it, or refresh its stamp.
+# Discovery calls this for every IP it resolved, so an IP the pool keeps serving
+# does not age out while it is still in use
+_known_touch() {
+  local ip="$1" tmp="$KNOWN_IPS_FILE.touch.$$" now
+  now=$(date +%s)
+  if [ -f "$KNOWN_IPS_FILE" ]; then
+    awk -v ip="$ip" -v ts="$now" '
+      NF { if ($1 == ip) { print ip, ts; seen = 1 } else print }
+      END { if (!seen) exit 1 }
+    ' "$KNOWN_IPS_FILE" > "$tmp" 2>/dev/null && { mv -f "$tmp" "$KNOWN_IPS_FILE"; return 0; }
+  fi
+  rm -f "$tmp" 2>/dev/null
+  printf '%s %s\n' "$ip" "$now" >> "$KNOWN_IPS_FILE" 2>/dev/null || true
 }
 
 pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
@@ -163,7 +192,8 @@ pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
   if route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null; then
     echo "[$(date +%H:%M:%S)] 🔄 Pinned endpoint route: $ip -> $TUN_IF (was: ${was:-none}, purged $n)"
     echo "$ip" >> "$RESOLVED_IPS_FILE" 2>/dev/null || true
-    grep -qx "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+    # the pool file is _known_touch's business: a re-pin is no evidence the IP was
+    # re-resolved, and refreshing the stamp here would keep a retired IP alive
   fi
 }
 
@@ -397,8 +427,25 @@ discover_endpoint_ips() {
     answer=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${host}&type=A" 2>/dev/null) || break
     ip=$(printf '%s' "$answer" | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('Answer') or [{}])[0].get('data',''))" 2>/dev/null || true)
     echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+    _known_touch "$ip"
     pin_endpoint_route "$ip"
   done
+  # prune the pool: an IP nothing re-resolved within the TTL is out — and unpinned
+  if [ -f "$KNOWN_IPS_FILE" ]; then
+    tmp="$KNOWN_IPS_FILE.pruned.$$"
+    : > "$tmp"
+    while read -r ip ts || [ -n "$ip" ]; do
+      [ -n "$ip" ] || continue
+      case "$ts" in ""|*[!0-9]*) ts="$now" ;; esac
+      if [ "$ts" -lt $(( now - ENDPOINT_IP_TTL )) ]; then
+        route -n delete -host "$ip" 2>/dev/null || true
+        echo "[$(date +%H:%M:%S)] 🕰 Expired endpoint IP: $ip (dropped from the pool, unpinned)"
+        continue
+      fi
+      printf '%s %s\n' "$ip" "$ts" >> "$tmp"
+    done < "$KNOWN_IPS_FILE"
+    mv -f "$tmp" "$KNOWN_IPS_FILE" 2>/dev/null || rm -f "$tmp"
+  fi
   return 0
 }
 # Hook called by the shared route guard every round (see vpn-coexisting-shared.sh).
@@ -554,7 +601,7 @@ if $PROXY_FOR_AWS_VPN; then
   for ip in $UNIQUE_IPS; do echo "   - $ip"; done
   # Seed the persistent known-endpoint pool (survives restarts; feeds the endpoint guard)
   for ip in $UNIQUE_IPS; do
-    grep -qx "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+    _known_touch "$ip"
   done
 
   # ===== Step 2: generate the sing-box config dynamically (write ip_cidr rules) =====

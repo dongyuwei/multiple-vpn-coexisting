@@ -438,7 +438,9 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
   pins them; the endpoint guard re-discovers via brook every 120 seconds
   (`ENDPOINT_REFRESH_INTERVAL`) and re-pins stolen routes every 2 seconds
   (`ENDPOINT_REPIN_INTERVAL`) — mid-session drift and the client's anti-loop route
-  steal both recover without a restart. If the VPN ever stops connecting entirely, a
+  steal both recover without a restart. The known set is bounded: a pool IP that
+  discovery stops re-resolving for `ENDPOINT_IP_TTL` (default 7 days — a retired ENI)
+  is dropped from the pool and unpinned. If the VPN ever stops connecting entirely, a
   restart is still the quickest reset
 - **Full-tunnel push (`redirect-gateway def1`)**: the endpoint pushes 0.0.0.0/1 +
   128.0.0.0/1, covering ALL IPv4 except the endpoint /32 — the brook client's upstream
