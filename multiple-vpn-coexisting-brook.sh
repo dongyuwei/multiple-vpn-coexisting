@@ -12,8 +12,8 @@
 #
 # How it works (proxy mode):
 #   1. Resolve the current AWS VPN endpoint IP through brook (socks5 1080)
-#   2. Generate the sing-box config dynamically (write the IPs into ip_cidr rules so
-#      direct-to-IP traffic also goes through the proxy)
+#   2. Validate the sing-box config as it is — no ip_cidr rewriting: `final:
+#      brook-proxy` makes the routing table the single source of truth
 #   3. Start the sing-box TUN (utun101, auto_route=false)
 #   4. Point the endpoint IP host routes at utun101 (surgical steering, no other traffic touched)
 #   5. Background guard monitors and repairs protected routes (covers subnet conflicts
@@ -96,9 +96,9 @@ ENDPOINT_GUARD_PID_FILE="$STATE_DIR/endpoint_guard.pid"
 #     seconds (it probes interfaces, resolves domains and queries the netbird CLI),
 #     far too slow here.
 #   - discovery (every ENDPOINT_REFRESH_INTERVAL seconds, default 120, via the shared
-#     guard hook): resolve fresh IPs through brook and grow the known set. It stops at
-#     the first failed request, so a degraded brook channel stalls that guard for one
-#     request timeout (6 s) instead of five.
+#     guard hook): resolve fresh IPs through brook, refresh their stamps in the pool,
+#     and grow the known set. It stops at the first failed request, so a degraded
+#     brook channel stalls that guard for one request timeout (6 s) instead of five.
 # With sing-box's `final: brook-proxy`, a pinned route alone is sufficient — no config
 # rewrite or sing-box restart is ever needed for a new or re-stolen endpoint IP.
 KNOWN_IPS_FILE="$STATE_DIR/endpoint_ips.known"
@@ -604,88 +604,15 @@ if $PROXY_FOR_AWS_VPN; then
     _known_touch "$ip"
   done
 
-  # ===== Step 2: generate the sing-box config dynamically (write ip_cidr rules) =====
-  log "Step 2: Generating the sing-box config dynamically (writing endpoint IPs into ip_cidr rules)..."
-  # Build the ip_cidr array (append /32 to each IP)
-  IP_CIDR_JSON=""
-  for ip in $UNIQUE_IPS; do
-    if [ -n "$IP_CIDR_JSON" ]; then
-      IP_CIDR_JSON="$IP_CIDR_JSON,"
-    fi
-    IP_CIDR_JSON="$IP_CIDR_JSON\"${ip}/32\""
-  done
-
-  # Back up the pristine config (create .orig only once, keeping an untouched "golden master")
-  # Afterwards every write is atomic (temp file + os.replace), so the config can never
-  # end up half-written
-  CONFIG_ORIG="${CONFIG}.orig"
-  if [ ! -f "$CONFIG_ORIG" ]; then
-    cp "$CONFIG" "$CONFIG_ORIG" && ok "Backed up the original config to $CONFIG_ORIG"
-  fi
-
-  # Remember the current config file's permissions and restore them after writing
-  # (see the note below the PYEOF block)
-  CONFIG_MODE=$(stat -f '%Lp' "$CONFIG" 2>/dev/null || echo 644)
-
-  # Update the ip_cidr rules in the config with python3
-  # Note: variables are passed via environment variables to avoid quoting conflicts
-  # during shell expansion
-  # Atomic write: temp file in the same directory, then os.replace (atomic on the same
-  # filesystem)
-  CONFIG_PATH="$CONFIG" IP_CIDR_LIST="$IP_CIDR_JSON" python3 <<'PYEOF'
-import json, os, tempfile
-config_path = os.environ['CONFIG_PATH']
-ip_cidr_str = os.environ['IP_CIDR_LIST']
-ip_cidr_list = [s.strip().strip('"') for s in ip_cidr_str.split(',') if s.strip()]
-
-with open(config_path, 'r') as f:
-    config = json.load(f)
-
-# Structure validation: error out if required fields are missing, avoiding an invalid config
-assert isinstance(config, dict), "config root is not an object"
-assert "route" in config and isinstance(config["route"], dict), "missing route section"
-assert "rules" in config["route"] and isinstance(config["route"]["rules"], list), "missing route.rules array"
-
-ip_cidr_rule = {"ip_cidr": ip_cidr_list, "outbound": "brook-proxy"}
-rules = config["route"]["rules"]
-updated = False
-for i, rule in enumerate(rules):
-    if isinstance(rule, dict) and "ip_cidr" in rule:
-        rules[i] = ip_cidr_rule
-        updated = True
-        break
-if not updated:
-    rules.append(ip_cidr_rule)
-
-# Atomic write: temp file in the same directory → os.replace
-dirname = os.path.dirname(os.path.abspath(config_path))
-fd, tmp = tempfile.mkstemp(dir=dirname, prefix=".sing-box-")
-try:
-    with os.fdopen(fd, 'w') as f:
-        json.dump(config, f, indent=2)
-    os.replace(tmp, config_path)
-except Exception:
-    try: os.unlink(tmp)
-    except OSError: pass
-    raise
-print("  ip_cidr rules updated:", ip_cidr_list)
-PYEOF
-
-  # The script runs under sudo; the mkstemp-written config ends up root-owned with mode
-  # 600, unreadable by the real user (even `git diff` would report Permission denied).
-  # Give ownership back to the real user and restore the original mode.
-  # The .orig created by the first cp is root-owned too; handle both.
-  if [ -n "${SUDO_USER:-}" ]; then
-    chown "$SUDO_USER:staff" "$CONFIG" "$CONFIG_ORIG" 2>/dev/null || true
-  fi
-  chmod "$CONFIG_MODE" "$CONFIG" 2>/dev/null || true
-
-  # Validate the config; restore from .orig on failure so the next start has a clean baseline
+  # ===== Step 2: validate the sing-box config as it is =====
+  # No ip_cidr list is written here: with `final: brook-proxy`, every packet that
+  # enters utun101 is proxied and only this script's /32 host routes decide what
+  # enters — so a second allowlist would be one more thing to keep in sync and could
+  # never change an outcome (see README-brook.md FAQ Q3). The config is the user's
+  # file and stays untouched; it is only checked once, before anything starts
+  log "Step 2: Validating the sing-box config..."
   if ! "$SING_BOX" check -c "$CONFIG" 2>/dev/null; then
-    err "Config validation failed"
-    if [ -f "$CONFIG_ORIG" ]; then
-      cp "$CONFIG_ORIG" "$CONFIG" && warn "Restored the original config from $CONFIG_ORIG"
-    fi
+    err "Config validation failed ($CONFIG)"
     exit 1
   fi
   ok "Config validation passed"

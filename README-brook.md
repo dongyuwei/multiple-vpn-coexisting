@@ -61,7 +61,7 @@ DBeaver / application
 utun8 —— the AWS VPN Client's OpenVPN interface: RDS traffic is encrypted/encapsulated here;
    │    the outer packet's destination becomes the endpoint's public IP:443/udp (e.g. 18.141.127.172)
    ▼ [routing table] /32 host route for the endpoint IP → utun101
-utun101 —— sing-box TUN: only ever sees tunnel outer packets, matched against ip_cidr rules
+utun101 —— sing-box TUN: only ever sees tunnel outer packets (final: brook-proxy → all of them ride the brook channel)
    ▼ socks5 (with UDP ASSOCIATE)
 brook(1080) → VPS → AWS endpoint
 ```
@@ -71,7 +71,7 @@ The two layers are independent, each responsible for its own stretch:
 | Layer | Traffic | Route taken | Who's responsible |
 |---|---|---|---|
 | Inner (business) | application ↔ RDS `10.99.0.56:5432` | the AWS VPN's own utun8 | routes pushed by AWS VPN Client + this scheme's route guard (so GP can't steal them) |
-| Outer (tunnel transport) | OpenVPN-encapsulated packets ↔ endpoint public IP:443/udp | utun101 → brook → VPS | this script's /32 host routes + sing-box `ip_cidr` rules |
+| Outer (tunnel transport) | OpenVPN-encapsulated packets ↔ endpoint public IP:443/udp | utun101 → brook → VPS | this script's /32 host routes; sing-box forwards everything that entered (`final: brook-proxy`) |
 
 Inner traffic cannot be accidentally proxied by sing-box: no RDS / private subnet in the
 routing table points at utun101, and the sing-box config also has an
@@ -91,8 +91,7 @@ is actually responsible for, see FAQ Q3.)
 | Tunnel-in-tunnel | intranet traffic such as RDS rides the AWS VPN's own utun and, once encapsulated by OpenVPN, **passes through utun101 as the outer packet**; utun101 never touches any private subnet (see "The tunnel-in-tunnel model") |
 | brook UDP relay | brook's socks5 **supports UDP ASSOCIATE**, so it can forward OpenVPN's UDP 443 data channel |
 | Remote DNS resolution | the endpoint hostname is resolved remotely via brook, avoiding GFW DNS pollution |
-| Dynamic config generation | after resolving the endpoint IPs, the script **writes them into the sing-box config's `ip_cidr` rules** (adapts automatically when AWS changes IPs) |
-| `ip_cidr` rules | an explicit allowlist of endpoint IPs written at startup; with `final: brook-proxy` (see FAQ Q3) it's belt-and-suspenders rather than mandatory — it exists because the OpenVPN client connects by IP and sniffing can't see a domain |
+| Config used as it is | the script never rewrites the config: with `final: brook-proxy` (see FAQ Q3) the routing table alone decides what gets proxied, so an `ip_cidr` allowlist in the config could never change an outcome — the file is only validated (`sing-box check`) at startup |
 | `remote-random-hostname` | the AWS endpoint uses a random prefix each time and its IPs are dynamic; the script resolves them dynamically through the socks5h proxy |
 | Route guard daemon | woken by every routing-table change (`route -n monitor`, a 30 s fallback poll) and repairs the DB routes automatically when GP or others take over (supports domains, so IP changes are followed too) |
 | Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (its own fast loop, woken by the routing-table change itself; until its monitor has delivered an event it polls every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, and once trusted it idles at most `ENDPOINT_QUIET_INTERVAL` seconds) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
@@ -106,7 +105,7 @@ is actually responsible for, see FAQ Q3.)
 | proxychains4 | hooks only TCP `connect()`; UDP is not proxied |
 | FlClash TUN + various DNS configs (fake-ip / redir-host / nameserver-policy) | global hijacking conflicts with the VPN TUN and cuts off the coding agent's network |
 | AWS endpoint on TCP 443 | tested: this endpoint has **no TCP**, UDP only |
-| Relying only on a `domain_suffix` rule | the AWS VPN Client connects by IP and sniffing can't see a domain; `ip_cidr` rules are mandatory |
+| Relying only on a `domain_suffix` rule | the AWS VPN Client connects by IP and sniffing can't see a domain; the /32 host routes (and `final: brook-proxy`) are what make the IP dials work |
 | Hardcoding endpoint IPs | AWS adds and removes ENIs; IPs change. Dynamic resolution + dynamic config writes are required |
 
 ## Usage
@@ -124,9 +123,9 @@ is actually responsible for, see FAQ Q3.)
    ```
 
 2. **sing-box config in the repo root**: copy the template once —
-   `cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json`. The script rewrites the
-   config's `ip_cidr` on every start, so the real file is gitignored; the `.example`
-   template carries placeholder IPs
+   `cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json`. The script never rewrites
+   this file — it is only validated at startup (`sing-box check`); the real file is
+   gitignored, the `.example` template carries placeholder IPs
 3. **Brook** running (Mac GUI client `v20210701`, listening on `127.0.0.1:1080` socks5 / `8010` http)
 4. **Tailscale DNS disabled**: uncheck "Use Tailscale DNS settings" in the Tailscale Mac
    client (otherwise its MagicDNS `100.100.100.100` can't resolve RDS and reports
@@ -166,7 +165,7 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 **Proxy mode (steps 0–5)**:
 0. **Clean up the previous run's leftovers** (kill the old sing-box + remove old routes + clean /etc/hosts, idempotent)
 1. **Resolve the current AWS endpoint IPs** (remotely via brook socks5h to avoid GFW pollution; collects ≥3 unique IPs)
-2. **Generate the sing-box config dynamically** (writes the resolved IPs into `ip_cidr` rules; backs up the `.orig` golden master on first run, atomic writes + `sing-box check` validation, automatic restore on failure)
+2. **Validate the sing-box config as it is** (`sing-box check`; the file is never rewritten — with `final: brook-proxy` the routing table is the single source of truth, see FAQ Q3)
 3. **Start the sing-box TUN** (utun101, auto_route=false)
 4. **Add endpoint host routes** → utun101
 5. **Verify endpoint reachability** (TCP probe on port 443)
@@ -421,7 +420,7 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 | File | Purpose |
 |---|---|
 | `./sing-box` | the sing-box binary (1.13.14, darwin-arm64). **Not committed to the repo**; download on first use per "Prerequisites" |
-| `./sing-box-aws-vpn.json` | sing-box config at runtime (the script rewrites `ip_cidr` on every start; backed up to `.orig` as the golden master on first run). **Gitignored** — copy from `sing-box-aws-vpn.json.example` on a fresh clone |
+| `./sing-box-aws-vpn.json` | sing-box config, used as it is (only validated at startup, never rewritten; the `ip_cidr` rule inherited from the example is harmless but unnecessary). **Gitignored** — copy from `sing-box-aws-vpn.json.example` on a fresh clone |
 | `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
@@ -473,9 +472,6 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
   independent of this scheme, can be used at the same time
 - **Run lock**: `/tmp/aws-vpn-proxy/run.lock` (atomic `mkdir` lock) prevents two
   instances at once; a stale lock is reclaimed automatically once its holder dies
-- **Atomic config writes**: the sing-box config is written to a temp file first, then
-  swapped in via `os.replace`; on validation failure it's restored from `.orig`, so it
-  can never end up half-written
 - **Tailscale**: just uncheck "Use Tailscale DNS settings" in the Mac client; Tailscale
   itself can stay on and doesn't affect IP connectivity
 - **GlobalProtect full-tunnel mode**: GP is Full Tunnel and grabs the default route. But
@@ -565,11 +561,11 @@ The sing-box config's core role consists of four blocks:
 
 1. **`inbounds` (tun)**: brings the utun101 interface into "existence" (name, address,
    `auto_route: false`). Only responsible for "being there", not for "traffic arriving";
-2. **`route.rules` (the soul)**: sorting inside the gate — `ip_cidr` matches the
-   endpoint IPs to `brook-proxy` (belt-and-suspenders: the OpenVPN client connects by
-   IP and sniffing can't see a domain); `ip_is_private → direct` + `final:
-   brook-proxy` define the boundary — private destinations stay direct, and everything
-   else that entered the gate rides the brook channel; `auto_detect_interface: true`
+2. **`route.rules` (the soul)**: sorting inside the gate — `ip_is_private → direct`
+   + `final: brook-proxy` define the boundary: private destinations stay direct, and
+   everything else that entered the gate rides the brook channel. (An `ip_cidr`
+   allowlist of endpoint IPs may still sit in the rules from older setups — it is
+   harmless but unnecessary, see the corollary below.) `auto_detect_interface: true`
    keeps the direct outbound on the current default interface, avoiding direct packets
    looping back into utun101;
 3. **`outbounds`**: defines the destinations — `brook-proxy`
@@ -584,10 +580,11 @@ Since `final: brook-proxy`, any packet that enters utun101 is proxied — and on
 script's `/32` routes ever send packets into utun101 (`auto_route: false`). The front
 gate alone decides what gets proxied, so there is no second list to keep in sync:
 
-- The startup `ip_cidr` write is belt-and-suspenders (an explicit allowlist), not a
-  requirement;
+- The script writes no `ip_cidr` list at all — such a list would duplicate what the
+  routing table already decides (any `ip_cidr` rule still present from the example or
+  an older setup is inert);
 - When AWS rotates endpoint IPs mid-session, the guard pins newly appeared `/32`s
-  automatically (see "Endpoint auto-refresh") — a stale `ip_cidr` no longer matters;
+  automatically — nothing in the config has to know;
 - The `ip_is_private → direct` rule keeps private destinations safe even if something
   else ever routed them into utun101.
 

@@ -66,6 +66,7 @@ SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-n
 
 # ===== Source the shared library (STATE_DIR must be set before sourcing) =====
 STATE_DIR="/tmp/aws-vpn-proxy-tailscale"
+# shellcheck disable=SC1091  # the shared library sits next to this script
 source ./vpn-coexisting-shared.sh
 
 # ===== Proxy scheme state files =====
