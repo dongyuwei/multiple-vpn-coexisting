@@ -429,6 +429,10 @@ if $PROXY_FOR_AWS_VPN; then
   ok "Dependency checks passed (sing-box + brook)"
 fi
 
+# ===== Mutual exclusion with the tailscale variant (running both would fight over
+# protected routes and /etc/hosts) =====
+refuse_if_sibling_running "${TS_STATE_DIR:-/tmp/aws-vpn-proxy-tailscale}" "multiple-vpn-coexisting-tailscale.sh (Tailscale variant)"
+
 # ===== Run lock =====
 acquire_coexisting_lock
 

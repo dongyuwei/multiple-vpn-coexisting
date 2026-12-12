@@ -71,8 +71,8 @@ source ./vpn-coexisting-shared.sh
 # ===== Proxy scheme state files =====
 ADVERTISED_FILE="$STATE_DIR/advertised_routes"   # the /32s added on the server this run (space-separated)
 
-# The brook variant's run lock (for the mutual-exclusion check)
-BROOK_LOCK_DIR="/tmp/aws-vpn-proxy/run.lock"
+# The brook variant's state dir (for the mutual-exclusion check)
+BROOK_STATE_DIR="/tmp/aws-vpn-proxy"
 
 # ===== Parse arguments =====
 parse_coexisting_args "$@"
@@ -214,13 +214,7 @@ fi
 
 # ===== Mutual exclusion with the brook variant (running both would fight over protected
 # routes and /etc/hosts) =====
-if [ -f "$BROOK_LOCK_DIR/pid" ]; then
-  BP=$(cat "$BROOK_LOCK_DIR/pid" 2>/dev/null || true)
-  if [ -n "$BP" ] && kill -0 "$BP" 2>/dev/null; then
-    err "multiple-vpn-coexisting-brook.sh (brook variant) is running (PID $BP); stop it first (the two schemes are mutually exclusive)."
-    exit 1
-  fi
-fi
+refuse_if_sibling_running "$BROOK_STATE_DIR" "multiple-vpn-coexisting-brook.sh (brook variant)"
 ok "Environment checks passed"
 
 # ===== Run lock =====

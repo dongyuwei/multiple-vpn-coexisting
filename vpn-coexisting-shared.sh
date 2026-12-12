@@ -892,6 +892,22 @@ release_coexisting_lock() {
   rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 
+# Refuse to start while the sibling variant runs: the two schemes fight over the
+# same protected routes and /etc/hosts. Each variant checks the other's run lock;
+# should a shared entry point make the two locks one, the check stays as a belt —
+# it also catches a variant left running from an older checkout
+# Usage: refuse_if_sibling_running <sibling STATE_DIR> <sibling name>
+refuse_if_sibling_running() {
+  local pidfile="$1/run.lock/pid" old_pid
+  [ -f "$pidfile" ] || return 0
+  old_pid=$(cat "$pidfile" 2>/dev/null || true)
+  if [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    err "$2 is running (PID $old_pid); stop it first (the two schemes are mutually exclusive)."
+    exit 1
+  fi
+  return 0
+}
+
 # ===== Step 0: clean up state left over from the last run (idempotent) =====
 # Cleans up stale daemons + /etc/hosts + protected routes
 coexisting_step0_cleanup() {

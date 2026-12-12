@@ -83,5 +83,11 @@ body_has "the monitor's descriptor is closed inside a group" "$SH" "_route_monit
 absent "no bare \`exec fd<... 2>...\` anywhere"                      'exec +[0-9]+[<>][^ ]* +2>' "$SH" "$BROOK" "$TS"
 
 echo ""
+echo "== The two variants refuse to run together, from both sides =="
+present "the shared check exists"                          'refuse_if_sibling_running\(\) \{' "$SH"
+present "the brook variant checks the tailscale lock"      'refuse_if_sibling_running .*aws-vpn-proxy-tailscale' "$BROOK"
+present "the tailscale variant checks the brook lock"      'refuse_if_sibling_running "\$BROOK_STATE_DIR"' "$TS"
+
+echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]
