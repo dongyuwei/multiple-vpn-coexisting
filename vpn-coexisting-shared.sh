@@ -553,10 +553,15 @@ coexisting_step0_cleanup() {
 # ===== Daemon management =====
 
 # Start the route guard daemon (repairs protected-route conflicts)
+# Each round also invokes coexisting_guard_hook when the main script defined one
+# (the brook variant uses it to refresh endpoint routes); hook failures are ignored
 start_route_guard() {
   (
     while true; do
       fix_protected_routes_once
+      if command -v coexisting_guard_hook >/dev/null 2>&1; then
+        coexisting_guard_hook || true
+      fi
       sleep 5
     done
   ) >> "$STATE_DIR/route_guard.log" 2>&1 &

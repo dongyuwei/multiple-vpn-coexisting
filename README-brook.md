@@ -92,9 +92,11 @@ is actually responsible for, see FAQ Q3.)
 | brook UDP relay | brook's socks5 **supports UDP ASSOCIATE**, so it can forward OpenVPN's UDP 443 data channel |
 | Remote DNS resolution | the endpoint hostname is resolved remotely via brook, avoiding GFW DNS pollution |
 | Dynamic config generation | after resolving the endpoint IPs, the script **writes them into the sing-box config's `ip_cidr` rules** (adapts automatically when AWS changes IPs) |
-| `ip_cidr` rules (mandatory) | the AWS VPN Client connects by IP, not by hostname, so sniffing can't see a domain — **you must match with `ip_cidr`**; `domain_suffix: amazonaws.com` alone is not enough |
+| `ip_cidr` rules | an explicit allowlist of endpoint IPs written at startup; with `final: brook-proxy` (see FAQ Q3) it's belt-and-suspenders rather than mandatory — it exists because the OpenVPN client connects by IP and sniffing can't see a domain |
 | `remote-random-hostname` | the AWS endpoint uses a random prefix each time and its IPs are dynamic; the script resolves them dynamically through the socks5h proxy |
 | Route guard daemon | checks the DB routes every 5 seconds in the background and repairs them automatically when GP or others take over (supports domains, so IP changes are followed too) |
+| Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, its own fast loop; the shared guard's cycle is too slow) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
+| Brook upstream bypass | `redirect-gateway def1` covers the whole IPv4 space except the endpoint /32 — including the brook client's own upstream (WSS to the VPS), dragging the tunnel's transport into the tunnel (a loop) and starving the data channel. The guard pins brook's established upstream peers back to the PHYSICAL default gateway (`route get default` — def1 outranks the default route but never replaces it), keeping the outer channel alive for the whole session. The pin exists **only while those /1 routes are installed** and is released as soon as they are gone: a standing static route would outlive a DHCP address change (e.g. after a router reboot) still bound to the interface's old address, after which every connection to the VPS fails locally with `EADDRNOTAVAIL` and the whole brook channel stays dead until the script is stopped. While pinned, the route is re-created whenever the physical path (interface, gateway, or interface address) changes |
 
 ### Dead ends already explored (so you don't have to)
 
@@ -121,11 +123,15 @@ is actually responsible for, see FAQ Q3.)
    chmod +x sing-box && ./sing-box version   # should print 1.13.14
    ```
 
-2. **Brook** running (Mac GUI client `v20210701`, listening on `127.0.0.1:1080` socks5 / `8010` http)
-3. **Tailscale DNS disabled**: uncheck "Use Tailscale DNS settings" in the Tailscale Mac
+2. **sing-box config in the repo root**: copy the template once —
+   `cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json`. The script rewrites the
+   config's `ip_cidr` on every start, so the real file is gitignored; the `.example`
+   template carries placeholder IPs
+3. **Brook** running (Mac GUI client `v20210701`, listening on `127.0.0.1:1080` socks5 / `8010` http)
+4. **Tailscale DNS disabled**: uncheck "Use Tailscale DNS settings" in the Tailscale Mac
    client (otherwise its MagicDNS `100.100.100.100` can't resolve RDS and reports
    SERVFAIL). Tailscale itself can stay on all the time
-4. The brook server on the VPS is running normally (v20260101)
+5. The brook server on the VPS is running normally (v20260101)
 
 ### Quick start
 
@@ -391,7 +397,7 @@ GP_INTERNAL_DOMAINS=(
 | File | Purpose |
 |---|---|
 | `./sing-box` | the sing-box binary (1.13.14, darwin-arm64). **Not committed to the repo**; download on first use per "Prerequisites" |
-| `./sing-box-aws-vpn.json` | sing-box config (TUN + brook upstream + surgical routing rules; the script updates `ip_cidr` dynamically); backed up to `.orig` as the golden master on first run |
+| `./sing-box-aws-vpn.json` | sing-box config at runtime (the script rewrites `ip_cidr` on every start; backed up to `.orig` as the golden master on first run). **Gitignored** — copy from `sing-box-aws-vpn.json.example` on a fresh clone |
 | `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
@@ -400,8 +406,20 @@ GP_INTERNAL_DOMAINS=(
 
 ## Notes
 
-- **AWS endpoint IPs can change**: AWS adds and removes ENIs. The script re-resolves on
-  every startup and adapts automatically. If the VPN stops connecting someday, restart the script
+- **AWS endpoint IPs can change**: AWS adds and removes ENIs. Startup re-resolves and
+  pins them; the endpoint guard re-discovers via brook every 120 seconds
+  (`ENDPOINT_REFRESH_INTERVAL`) and re-pins stolen routes every 2 seconds
+  (`ENDPOINT_REPIN_INTERVAL`) — mid-session drift and the client's anti-loop route
+  steal both recover without a restart. If the VPN ever stops connecting entirely, a
+  restart is still the quickest reset
+- **Full-tunnel push (`redirect-gateway def1`)**: the endpoint pushes 0.0.0.0/1 +
+  128.0.0.0/1, covering ALL IPv4 except the endpoint /32 — the brook client's upstream
+  WSS would be dragged into the AWS tunnel (a loop) and the data channel would starve.
+  The endpoint guard pins brook's upstream peers to the physical gateway every round
+  while those routes are installed — and releases the pin once they are gone, so with
+  the VPN disconnected the script leaves no static route behind — making this
+  automatic; before the guard existed this exact push caused a
+  connect/drop cycle every ~25 s
 - **`kill -9` cannot clean up routes**: SIGKILL doesn't fire the trap. But step 0 of the
   next startup clears leftovers, so it's safe
 - **Multi-VPN subnet conflicts**: GP may push subnets that conflict with RDS/Tencent
@@ -505,30 +523,33 @@ The sing-box config's core role consists of four blocks:
 1. **`inbounds` (tun)**: brings the utun101 interface into "existence" (name, address,
    `auto_route: false`). Only responsible for "being there", not for "traffic arriving";
 2. **`route.rules` (the soul)**: sorting inside the gate — `ip_cidr` matches the
-   endpoint IPs to `brook-proxy` (mandatory: the OpenVPN client connects by IP, and
-   sniffing can't see a domain); `ip_is_private → direct` + `final: direct` guarantee
-   zero interference; `auto_detect_interface: true` makes the direct outbound follow the
-   current default interface, avoiding direct packets looping back into utun101;
+   endpoint IPs to `brook-proxy` (belt-and-suspenders: the OpenVPN client connects by
+   IP and sniffing can't see a domain); `ip_is_private → direct` + `final:
+   brook-proxy` define the boundary — private destinations stay direct, and everything
+   else that entered the gate rides the brook channel; `auto_detect_interface: true`
+   keeps the direct outbound on the current default interface, avoiding direct packets
+   looping back into utun101;
 3. **`outbounds`**: defines the destinations — `brook-proxy`
    (socks5://127.0.0.1:1080, relying on brook's UDP ASSOCIATE to forward UDP), `direct`,
    `block`;
 4. **`dns`**: resolution rules inside the gate — `amazonaws.com` suffixes resolve via
    remote DoH through brook (pollution-proof), everything else resolves locally.
 
-**Key corollary — the same set of IPs must be written twice and kept in sync**:
+**Key corollary — the routing table is the single source of truth**:
 
-- Routes added but no `ip_cidr` written: packets enter utun101 but match no rule, fall
-  to `final: direct` and leave via en0 unchanged — the trip was pointless, and the GFW
-  cuts it just the same;
-- `ip_cidr` written but no routes added: with `auto_route: false` no packet is ever
-  delivered into utun101, so none of the rules ever match — equally pointless.
+Since `final: brook-proxy`, any packet that enters utun101 is proxied — and only the
+script's `/32` routes ever send packets into utun101 (`auto_route: false`). The front
+gate alone decides what gets proxied, so there is no second list to keep in sync:
 
-So each startup does two things: step 2 writes the resolved IPs into the config's
-`ip_cidr` (atomic write + `sing-box check` validation), and step 4 adds `/32` host
-routes for the same set of IPs; when AWS changes IPs, both change together.
+- The startup `ip_cidr` write is belt-and-suspenders (an explicit allowlist), not a
+  requirement;
+- When AWS rotates endpoint IPs mid-session, the guard pins newly appeared `/32`s
+  automatically (see "Endpoint auto-refresh") — a stale `ip_cidr` no longer matters;
+- The `ip_is_private → direct` rule keeps private destinations safe even if something
+  else ever routed them into utun101.
 
 In one sentence: **the routing table is the "ticket into the gate"; the sing-box config
-is the "itinerary after entering"**. `auto_route: false` plus script-managed routes
-decouples "whether sing-box is used" from "who gets proxied" — which is also the
-essential difference from FlClash's global TUN mode (where sing-box grabs the default
-route itself).
+trusts the gate**. `auto_route: false` plus script-managed routes still decouple
+"whether sing-box is used" from "who gets proxied" — which remains the essential
+difference from FlClash's global TUN mode (where sing-box grabs the default route
+itself).

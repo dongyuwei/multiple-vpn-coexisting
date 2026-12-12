@@ -36,6 +36,13 @@ SING_BOX="./sing-box"
 CONFIG="./sing-box-aws-vpn.json"
 TUN_IF="utun101"
 BROOK_SOCKS="socks5h://127.0.0.1:1080"
+# Endpoint IP auto-refresh: re-resolve via brook every N seconds and pin newly appeared
+# endpoint /32s onto $TUN_IF (AWS rotates its endpoint ENI set mid-session)
+ENDPOINT_REFRESH_INTERVAL="${ENDPOINT_REFRESH_INTERVAL:-120}"
+# Dedicated endpoint guard cadence (seconds): re-pin stolen endpoint routes. Must stay
+# far below the OpenVPN ping-restart window (pushed as 20 s) — the client steals the
+# route on EVERY (re)connect, and a slow response kills the tunnel
+ENDPOINT_REPIN_INTERVAL="${ENDPOINT_REPIN_INTERVAL:-2}"
 # VPN_BASE (the AWS VPN endpoint) lives in config.sh (auto-loaded when the shared
 # library is sourced; gitignored)
 
@@ -46,6 +53,256 @@ source ./vpn-coexisting-shared.sh
 # ===== Proxy scheme state files =====
 RESOLVED_IPS_FILE="$STATE_DIR/resolved_ips"
 SINGBOX_PID_FILE="$STATE_DIR/singbox.pid"
+ENDPOINT_GUARD_PID_FILE="$STATE_DIR/endpoint_guard.pid"
+
+# ===== Endpoint route maintenance =====
+# Two failure modes attack the endpoint routes, both observed live:
+#   1. Route steal on EVERY (re)connect: the OpenVPN client receives
+#      `redirect-gateway def1` from the server and, to avoid a routing loop, adds a
+#      host route for the dialed endpoint IP via the ORIGINAL gateway (en0) —
+#      clobbering our utun101 pin. Endpoint packets then go direct → GFW drops them →
+#      the server receives no pings → the client dies on pushed `ping-restart 20`
+#      (~25 s cycle with the 5 s restart pause, plus a fresh SSO/SAML challenge).
+#   2. AWS rotates its endpoint ENI set: startup's resolve (random-prefix DNS returns
+#      a random SUBSET of the pool) misses IPs the client may dial later.
+# Countermeasures (two independent loops, both no-ops when everything is fine):
+#   - dedicated endpoint guard (every ENDPOINT_REPIN_INTERVAL seconds, default 2):
+#     a cheap route-table check over the KNOWN endpoint set, purging and re-pinning
+#     anything not on $TUN_IF — ~2 s recovery outruns the 20 s ping-restart clock.
+#     Runs in its own fast subshell: the shared route guard's cycle is bloated by
+#     protected-route dig timeouts and netbird probes (10-30 s), far too slow here.
+#   - discovery (every ENDPOINT_REFRESH_INTERVAL seconds, default 120, via the shared
+#     guard hook): resolve fresh IPs through brook and grow the known set.
+# With sing-box's `final: brook-proxy`, a pinned route alone is sufficient — no config
+# rewrite or sing-box restart is ever needed for a new or re-stolen endpoint IP.
+KNOWN_IPS_FILE="$STATE_DIR/endpoint_ips.known"
+BYPASS_IPS_FILE="$STATE_DIR/bypass_ips"
+
+# All netstat lines carrying a route for $ip (interface column). `route -n get` is NOT
+# enough for steal detection: the client's anti-loop route (gateway-style) and ours
+# (-interface style) can COEXIST in the table, with route get showing only ours — the
+# table itself is the source of truth
+_routes_for_ip() {  # $1 = ip → prints interfaces, one per line, deduplicated
+  netstat -rn -f inet 2>/dev/null \
+    | awk -v ip="$1" '{d=$1; sub(/\/32$/, "", d)} d == ip {print $4}' | sort -u
+}
+
+known_endpoint_ips() {
+  # Known set = persisted pool ∪ this session's resolved IPs (persisted across restarts)
+  cat "$KNOWN_IPS_FILE" "$RESOLVED_IPS_FILE" 2>/dev/null \
+    | sort -u | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || true
+}
+
+pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
+  local ip="$1" was n ifs
+  ifs=$(_routes_for_ip "$ip")
+  # No-op only when the table carries exactly our route (no foreign duplicates)
+  [ "$ifs" = "$TUN_IF" ] && return 0
+  was=$(route -n get "$ip" 2>/dev/null | awk '/interface/{print $2}' || true)
+  # Purge EVERY route for this destination before pinning: the client's anti-loop entry
+  # coexists with ours and `route get` may show either — only a full purge converges
+  n=0
+  while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
+    n=$((n + 1))
+  done
+  if route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null; then
+    echo "[$(date +%H:%M:%S)] 🔄 Pinned endpoint route: $ip -> $TUN_IF (was: ${was:-none}, purged $n)"
+    echo "$ip" >> "$RESOLVED_IPS_FILE" 2>/dev/null || true
+    grep -qx "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+  fi
+}
+
+repin_endpoint_routes() {
+  local ip
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    pin_endpoint_route "$ip"
+  done < <(known_endpoint_ips)
+  return 0
+}
+
+# ===== Brook upstream bypass =====
+# The VPN server pushes `redirect-gateway def1`: after connect, 0.0.0.0/1 + 128.0.0.0/1
+# send EVERYTHING (except the endpoint /32 the client exempts) through the tunnel —
+# including the brook client's own upstream connections (WSS to the VPS / its reverse
+# proxy). That drags the tunnel's own transport into the tunnel (a loop), the data
+# channel starves, and OpenVPN ping-restart (20 s) tears the session down.
+# Countermeasure: pin brook's upstream peers to the PHYSICAL default path.
+# def1 never replaces the default route entry itself — it only outranks it with /1s —
+# so `route -n get default` always yields the physical gateway, even mid-tunnel.
+#
+# The pin must exist ONLY while those /1 routes are installed. When nothing captures
+# the upstream, the default route already takes it out the physical path, and keeping
+# a static host route anyway is actively harmful: a standing static route OUTLIVES a
+# DHCP address change (e.g. after a router reboot) still bound to the interface's old
+# address, after which every connect() to that IP fails instantly on this machine with
+# EADDRNOTAVAIL ("Can't assign requested address") — taking the whole brook channel
+# down while the script is merely running, AWS VPN connected or not.
+# While pinned, the route is re-created whenever the physical path it was pinned on
+# (interface, gateway, or interface address) is no longer the current one.
+# State file (bypass_ips): one line per known upstream IP —
+#   "<ip> <iface>|<gw>|<ifaddr>"  pinned, on that exact physical path
+#   "<ip> -"                      known, not pinned
+_default_path() {  # prints "<iface> <gateway|->" (an interface route's "link#N" gateway → "-")
+  route -n get default 2>/dev/null \
+    | awk '/interface/{ifc=$2} /gateway/{gw=$2} END {if (gw ~ /^link#/) gw="-"; if (ifc != "") printf "%s %s\n", ifc, (gw != "" ? gw : "-")}'
+}
+
+_ifaddr4() {  # $1 = iface → its first IPv4 address (empty if none)
+  ifconfig "$1" 2>/dev/null | awk '/inet /{print $2; exit}'
+}
+
+_def1_active() {  # true while redirect-gateway def1 style routes (0/1 + 128.0/1) are installed
+  netstat -rn -f inet 2>/dev/null | awk '$1 == "0/1" || $1 == "128.0/1" {f=1} END {exit !f}'
+}
+
+_route_paths_for_ip() {  # $1 = ip → one "<iface>|<gateway>" per table row (link# → "-")
+  netstat -rn -f inet 2>/dev/null \
+    | awk -v ip="$1" '{d=$1; sub(/\/32$/, "", d)} d == ip {g=$2; if (g ~ /^link#/) g="-"; print $4 "|" g}' \
+    | sort -u
+}
+
+_bypass_key() {  # identity of the physical path RIGHT NOW: "<iface>|<gw>|<iface addr>"
+  local path ifc gw
+  path=$(_default_path) || return 1
+  ifc="${path%% *}"; gw="${path#* }"
+  [ -n "$ifc" ] || return 1
+  printf '%s|%s|%s' "$ifc" "$gw" "$(_ifaddr4 "$ifc")"
+}
+
+_bypass_record() {  # $1 = ip, $2 = key ("-" = known but not pinned); rewrites that line
+  local tmp="$BYPASS_IPS_FILE.$$"
+  awk -v ip="$1" '$1 != ip' "$BYPASS_IPS_FILE" 2>/dev/null > "$tmp"
+  echo "$1 $2" >> "$tmp"
+  mv -f "$tmp" "$BYPASS_IPS_FILE" 2>/dev/null || rm -f "$tmp"
+}
+
+brook_peer_ips() {  # established remote peers of whatever listens on the brook socks5 port
+  local pid line remote rip
+  for pid in $(lsof -nP -iTCP:1080 -sTCP:LISTEN -t 2>/dev/null); do
+    while IFS= read -r line; do
+      line="${line%% (*}"
+      remote="${line#*->}"
+      [ "$remote" = "$line" ] && continue
+      rip="${remote%%:*}"
+      echo "$rip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+      case "$rip" in 127.*) continue ;; esac
+      echo "$rip"
+    done < <(lsof -nP -a -p "$pid" -iTCP -sTCP:ESTABLISHED 2>/dev/null | awk 'NR>1 {print $9}')
+  done | sort -u
+}
+
+# Drop every pin we own: used when nothing captures the upstream any more
+_release_bypass_pins() {
+  local ip key n
+  while read -r ip key; do
+    [ -n "$ip" ] && [ "$key" != "-" ] || continue
+    n=0
+    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
+      n=$((n + 1))
+    done
+    _bypass_record "$ip" "-"
+    [ "$n" -gt 0 ] && echo "[$(date +%H:%M:%S)] ♻️ Released brook bypass: $ip (no full-tunnel capture; the default route applies)"
+  done < "$BYPASS_IPS_FILE"
+  return 0
+}
+
+repin_bypass_routes() {
+  local ip peers key path ifc gw recorded paths n
+  # Keep learning brook's upstream peers even when nothing needs pinning yet, so the
+  # IP is already known by the time a full tunnel appears (a dial made during the
+  # capture hangs and never shows up as an established socket)
+  peers=$(brook_peer_ips)
+  while IFS= read -r ip; do
+    [ -n "$ip" ] || continue
+    awk -v ip="$ip" '$1 == ip {f=1} END {exit !f}' "$BYPASS_IPS_FILE" 2>/dev/null \
+      || echo "$ip -" >> "$BYPASS_IPS_FILE"
+  done <<< "$peers"
+  if ! _def1_active; then
+    _release_bypass_pins
+    return 0
+  fi
+  key=$(_bypass_key) || return 0
+  ifc="${key%%|*}"
+  path="${key#*|}"; gw="${path%%|*}"
+  while read -r ip recorded; do
+    [ -n "$ip" ] || continue
+    paths=$(_route_paths_for_ip "$ip")
+    # Fresh = exactly one row, on this very path, pinned on the path as it is NOW
+    if [ -n "$paths" ] && [ "$recorded" = "$key" ] && [ "$paths" = "$ifc|$gw" ]; then
+      continue
+    fi
+    n=0
+    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
+      n=$((n + 1))
+    done
+    if [ "$gw" = "-" ]; then
+      route -n add -host "$ip" -interface "$ifc" 2>/dev/null || continue
+    else
+      route -n add -host "$ip" "$gw" 2>/dev/null || continue
+    fi
+    _bypass_record "$ip" "$key"
+    echo "[$(date +%H:%M:%S)] 🔄 Pinned brook bypass: $ip -> ${gw} (${ifc}) (was: ${paths:-default})"
+  done < "$BYPASS_IPS_FILE"
+  return 0
+}
+
+# Remove the bypass routes we pinned (exit cleanup + step-0 leftovers).
+# Only entries recorded as pinned are touched — a merely known IP may have host
+# routes owned by someone else
+delete_bypass_routes() {
+  [ -f "$BYPASS_IPS_FILE" ] || return 0
+  local ip key n
+  while read -r ip key; do
+    [ -n "$ip" ] && [ "$key" != "-" ] || continue
+    n=0
+    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
+      n=$((n + 1))
+    done
+  done < "$BYPASS_IPS_FILE"
+  rm -f "$BYPASS_IPS_FILE"
+}
+
+# Dedicated fast guard: only cheap route/netstat/lsof lookups — no DNS or netbird calls
+start_endpoint_guard() {
+  (
+    while true; do
+      repin_endpoint_routes
+      repin_bypass_routes
+      sleep "$ENDPOINT_REPIN_INTERVAL"
+    done
+  ) >> "$STATE_DIR/endpoint_guard.log" 2>&1 &
+  echo $! > "$ENDPOINT_GUARD_PID_FILE"
+  ok "Endpoint guard daemon started (PID $(cat "$ENDPOINT_GUARD_PID_FILE")), re-pinning endpoint + brook bypass routes every ${ENDPOINT_REPIN_INTERVAL}s"
+}
+
+discover_endpoint_ips() {
+  local now last stamp prefix host ip i
+  now=$(date +%s)
+  stamp="$STATE_DIR/endpoint_refresh.stamp"
+  last=$(cat "$stamp" 2>/dev/null || echo 0)
+  if [ $(( now - last )) -lt "$ENDPOINT_REFRESH_INTERVAL" ]; then
+    return 0
+  fi
+  echo "$now" > "$stamp" 2>/dev/null || true
+  # Resolve a few random-prefix hostnames through brook, like step 1 does
+  for i in 1 2 3 4 5; do
+    prefix=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
+    host="${prefix}.${VPN_BASE}"
+    ip=$(curl -s --max-time 6 -x "$BROOK_SOCKS" "https://dns.google/resolve?name=${host}&type=A" \
+      | python3 -c "import sys,json;d=json.load(sys.stdin);print((d.get('Answer') or [{}])[0].get('data',''))" 2>/dev/null || true)
+    echo "$ip" | grep -qE '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || continue
+    pin_endpoint_route "$ip"
+  done
+  return 0
+}
+# Hook called by the shared route guard every round (see vpn-coexisting-shared.sh).
+# Only the slow discovery lives here; the fast re-pin loop is start_endpoint_guard.
+coexisting_guard_hook() {
+  # Endpoint maintenance only makes sense in proxy mode (utun101 exists then)
+  $PROXY_FOR_AWS_VPN || return 0
+  discover_endpoint_ips
+}
 
 # ===== Parse arguments =====
 parse_coexisting_args "$@"
@@ -91,6 +348,11 @@ cleanup() {
     rm -f "$RESOLVED_IPS_FILE"
   fi
 
+  # Stop the endpoint guard daemon
+  kill_from_pidfile "$ENDPOINT_GUARD_PID_FILE" "endpoint guard daemon"
+  # Remove the brook upstream bypass routes we added
+  delete_bypass_routes
+
   # Stop sing-box
   if [ -f "$SINGBOX_PID_FILE" ]; then
     SB_PID=$(cat "$SINGBOX_PID_FILE" 2>/dev/null || true)
@@ -128,6 +390,8 @@ log "Step 0: Cleaning up state from the previous run..."
 coexisting_step0_cleanup
 
 # Proxy-specific step 0
+kill_from_pidfile "$ENDPOINT_GUARD_PID_FILE" "endpoint guard daemon"
+delete_bypass_routes  # bypass routes left over from an abnormal exit
 OLD_SB=$(pgrep -f "sing-box run -c $CONFIG" 2>/dev/null || true)
 if [ -n "$OLD_SB" ]; then
   warn "Found an old sing-box process (PID $OLD_SB), stopping it first"
@@ -175,6 +439,10 @@ if $PROXY_FOR_AWS_VPN; then
 
   ok "Resolved $IP_COUNT endpoint IP(s):"
   for ip in $UNIQUE_IPS; do echo "   - $ip"; done
+  # Seed the persistent known-endpoint pool (survives restarts; feeds the 5 s repin loop)
+  for ip in $UNIQUE_IPS; do
+    grep -qx "$ip" "$KNOWN_IPS_FILE" 2>/dev/null || echo "$ip" >> "$KNOWN_IPS_FILE"
+  done
 
   # ===== Step 2: generate the sing-box config dynamically (write ip_cidr rules) =====
   log "Step 2: Generating the sing-box config dynamically (writing endpoint IPs into ip_cidr rules)..."
@@ -289,6 +557,9 @@ PYEOF
       route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null && ok "Route: $ip -> $TUN_IF" || warn "Failed to add route $ip"
     fi
   done
+  # Dedicated fast guard: the VPN client re-adds an anti-loop route for the dialed
+  # endpoint on every (re)connect; restoring within ~2 s outruns its ping-restart (20 s)
+  start_endpoint_guard
 
   # ===== Step 5: verify endpoint reachability =====
   log "Step 5: Verifying endpoint reachability..."
@@ -349,6 +620,8 @@ if $PROXY_FOR_AWS_VPN; then
   for ip in $UNIQUE_IPS; do echo "  - $ip"; done
   echo ""
   echo "sing-box PID: $SB_PID (log: $SB_LOG)"
+  echo "Endpoint guard PID: $(cat "$ENDPOINT_GUARD_PID_FILE" 2>/dev/null || echo ?) (log: $STATE_DIR/endpoint_guard.log)"
+  echo "Brook bypass: $(awk 'NF' "$BYPASS_IPS_FILE" 2>/dev/null | wc -l | tr -d ' ') upstream IP(s) known (pinned to the physical gateway only while a full-tunnel capture is active)"
 fi
 RG_PID=$(cat "$ROUTE_GUARD_PID_FILE" 2>/dev/null || echo ?)
 DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)

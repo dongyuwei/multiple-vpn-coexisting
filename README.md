@@ -47,8 +47,9 @@ the full walkthrough.
 ## Quick start
 
 ```bash
-# 1. One-time setup: create your private config (gitignored) and fill in your networks
-cp config.sh.example config.sh
+# 1. One-time setup: create your private configs (gitignored)
+cp config.sh.example config.sh                          # your networks — edit this one
+cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json  # brook variant only
 
 # 2. Office network — VPN coexistence management only
 sudo bash ./multiple-vpn-coexisting-without-proxy.sh
@@ -131,8 +132,9 @@ OpenVPN 外层包）送进一条外层通道；隧道之外的一切照常直连
 ## 快速上手
 
 ```bash
-# 1. 一次性准备：创建私有配置（已 gitignore）并填入自己的网络信息
-cp config.sh.example config.sh
+# 1. 一次性准备：创建私有配置（已 gitignore）
+cp config.sh.example config.sh                          # 你的网络信息——编辑这个
+cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json  # 仅 brook 方案需要
 
 # 2. 公司网络 —— 只做 VPN 共存管理
 sudo bash ./multiple-vpn-coexisting-without-proxy.sh
