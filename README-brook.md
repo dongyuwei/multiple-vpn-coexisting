@@ -122,10 +122,11 @@ is actually responsible for, see FAQ Q3.)
    chmod +x sing-box && ./sing-box version   # should print 1.13.14
    ```
 
-2. **sing-box config in the repo root**: copy the template once —
-   `cp sing-box-aws-vpn.json.example sing-box-aws-vpn.json`. The script never rewrites
-   this file — it is only validated at startup (`sing-box check`); the real file is
-   gitignored, the `.example` template carries placeholder IPs
+2. **sing-box config in the repo root**: it ships with the repo (`sing-box-aws-vpn.json`,
+   committed) and works as is — no copy step, no secrets in it. The script never rewrites
+   the file; it is only validated at startup (`sing-box check`). If you ever check out an
+   older revision (whose script still injected the endpoint IPs), do not commit that
+   change — it would carry the real endpoint IPs
 3. **Brook** running (Mac GUI client `v20210701`, listening on `127.0.0.1:1080` socks5 / `8010` http)
 4. **Tailscale DNS disabled**: uncheck "Use Tailscale DNS settings" in the Tailscale Mac
    client (otherwise its MagicDNS `100.100.100.100` can't resolve RDS and reports
@@ -420,7 +421,7 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 | File | Purpose |
 |---|---|
 | `./sing-box` | the sing-box binary (1.13.14, darwin-arm64). **Not committed to the repo**; download on first use per "Prerequisites" |
-| `./sing-box-aws-vpn.json` | sing-box config, used as it is (only validated at startup, never rewritten; the `ip_cidr` rule inherited from the example is harmless but unnecessary). **Gitignored** — copy from `sing-box-aws-vpn.json.example` on a fresh clone |
+| `./sing-box-aws-vpn.json` | sing-box config, **committed** and used as it is (only validated at startup, never rewritten; no `ip_cidr` allowlist — with `final: brook-proxy` one would be inert anyway) |
 | `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
@@ -581,8 +582,8 @@ script's `/32` routes ever send packets into utun101 (`auto_route: false`). The 
 gate alone decides what gets proxied, so there is no second list to keep in sync:
 
 - The script writes no `ip_cidr` list at all — such a list would duplicate what the
-  routing table already decides (any `ip_cidr` rule still present from the example or
-  an older setup is inert);
+  routing table already decides (any `ip_cidr` rule left over from an older setup is
+  inert);
 - When AWS rotates endpoint IPs mid-session, the guard pins newly appeared `/32`s
   automatically — nothing in the config has to know;
 - The `ip_is_private → direct` rule keeps private destinations safe even if something

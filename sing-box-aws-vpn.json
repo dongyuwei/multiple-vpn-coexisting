@@ -68,13 +68,6 @@
         "outbound": "brook-proxy"
       },
       {
-        "ip_cidr": [
-          "198.51.100.10/32",
-          "198.51.100.11/32"
-        ],
-        "outbound": "brook-proxy"
-      },
-      {
         "ip_is_private": true,
         "outbound": "direct"
       }
