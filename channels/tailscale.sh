@@ -68,15 +68,20 @@ sg_set_routes() {
 }
 
 # Tailscale interface: the utun whose inet address falls in the CGNAT range
-# 100.64.0.0/10 (100.64.x through 100.127.x)
+# 100.64.0.0/10 (100.64.x through 100.127.x). One ifconfig for all utuns, lowest
+# number wins — this used to be one ifconfig per utun0..15.
+# No `exit` in the awk: it would leave ifconfig writing into a closed pipe, which
+# pipefail reports as a failure
 detect_tailscale_if() {
-  local i ip
-  for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-    ip=$(ifconfig "utun$i" 2>/dev/null | awk '/inet /{print $2}' || true)
-    if [ -n "$ip" ] && echo "$ip" | grep -qE '^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.'; then
-      echo "utun$i"; return 0
-    fi
-  done
+  ifconfig 2>/dev/null | awk '
+    /^[a-z0-9]+:/ { ifc = $1; sub(/:$/, "", ifc) }
+    /inet / && !seen[ifc]++ && ifc ~ /^utun([0-9]|1[0-5])$/ &&
+      $2 ~ /^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\./ { hit[substr(ifc, 5) + 0] = ifc }
+    END {
+      lo = -1
+      for (i = 0; i <= 15; i++) if (i in hit && (lo < 0 || i < lo)) { lo = i; out = hit[i] }
+      if (out != "") print out
+    }' || true
   return 0
 }
 
@@ -200,7 +205,7 @@ channel_start_proxy() {
 # 3 distinct IPs are collected — exactly 1 ssh login in total.
 log "Step 1: Resolving endpoint IPs remotely on the SG node via ssh (batch resolve in a single connection)..."
 HOSTS=""
-for i in $(seq 1 10); do
+for _ in $(seq 1 10); do
   PREFIX=$(head -c 5 /dev/urandom | xxd -p 2>/dev/null)
   HOSTS="$HOSTS ${PREFIX}.${VPN_BASE}"
 done

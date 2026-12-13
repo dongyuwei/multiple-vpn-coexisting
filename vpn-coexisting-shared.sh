@@ -26,6 +26,8 @@
 #   start_dns_guard                   - start the DNS guard daemon
 #   clean_resolver_files              - remove the managed /etc/resolver files
 #   update_resolver_files             - create/update/remove the managed /etc/resolver files
+#   kill_pid                          - stop a process by PID: TERM, a second of grace, then KILL
+#   kill_from_pidfile                 - stop a leftover process by PID file
 #   wait_route_event                  - wait for a change of the routing table (or a timeout)
 #   show_coexisting_status            - show VPN interface/protected route/domain status
 #   detect_netbird_if                 - detect the NetBird interface (empty if not installed/connected)
@@ -237,7 +239,9 @@ _netbird_cli_to_file() {
 detect_netbird_if() {
   command -v netbird >/dev/null 2>&1 || return 0
   local status_file nbip line
-  status_file="$STATE_DIR/netbird_status.raw"
+  # A per-user temp file, NOT STATE_DIR: --status runs as an ordinary user, and a
+  # root run's STATE_DIR (0700) would refuse the write
+  status_file="${TMPDIR:-/tmp}/netbird_status.$$.raw"
   _netbird_cli_to_file "$status_file" "$NETBIRD_CLI_TIMEOUT" netbird status \
     || { rm -f "$status_file" 2>/dev/null; return 0; }
   # "NetBird IP: 100.64.0.2/16" → the address without its prefix length
@@ -825,18 +829,24 @@ nameserver $ns"
 
 # ===== Generic utilities =====
 
+# Stop a process by PID: TERM, a second of grace, then KILL (nothing on the way out
+# of a cleanup or a restart may block on a process that ignores TERM)
+kill_pid() {
+  local pid="$1" name="$2"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || return 0
+  warn "Stopping $name (PID $pid)"
+  kill "$pid" 2>/dev/null || true
+  sleep 1
+  kill -9 "$pid" 2>/dev/null || true
+}
+
 # Stop a leftover process by PID file (a guard daemon left behind by a previous
 # kill -9 or other abnormal exit)
 kill_from_pidfile() {
   local pidfile="$1" name="$2" pid
   [ -f "$pidfile" ] || return 0
   pid=$(cat "$pidfile" 2>/dev/null || true)
-  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    warn "Found leftover $name (PID $pid), stopping it first"
-    kill "$pid" 2>/dev/null || true
-    sleep 1
-    kill -9 "$pid" 2>/dev/null || true
-  fi
+  kill_pid "$pid" "$name"
   rm -f "$pidfile"
 }
 
@@ -848,6 +858,9 @@ init_coexisting() {
   # chmod fails when running as non-root, and set -e must not kill us here, otherwise
   # the friendly "root required" message below would never be seen
   chmod 700 "$STATE_DIR" 2>/dev/null || true
+  # The parent (/tmp/vpn-coexisting) stays traversable: an ordinary user's --status
+  # walks through it to read the run lock, whatever the umask was
+  chmod 755 "${STATE_DIR%/*}" 2>/dev/null || true
 }
 
 # ===== Run lock (atomic mkdir lock; prevents concurrent instances) =====
@@ -864,6 +877,11 @@ acquire_coexisting_lock() {
     mkdir "$LOCK_DIR" 2>/dev/null || { err "Cannot create lock $LOCK_DIR"; exit 1; }
   }
   echo $$ > "$LOCK_DIR/pid"
+  # --status reads this back: the lock is shared, so it knows the running channel
+  echo "${CHANNEL:-?}" > "$LOCK_DIR/channel"
+  # --status runs WITHOUT sudo and must see the lock: keep it world-readable
+  # whatever the umask was (the parent is made traversable in init_coexisting)
+  chmod 755 "$LOCK_DIR" 2>/dev/null || true
   ok "Run lock acquired (PID $$)"
 }
 
@@ -1011,6 +1029,17 @@ wait_route_event() {
   # shellcheck disable=SC2034
   ROUTE_EVENT="change"
   return 0
+}
+
+# True when the process $1 exists. EPERM (a process of another user) counts as
+# ALIVE: --status runs as an ordinary user, and `kill -0` on a root run answers
+# EPERM exactly when the process is really there — the run must not be
+# misreported as dead. Only a real "no such process" means dead
+_pid_alive() {
+  local err
+  err=$(kill -0 "$1" 2>&1) && return 0
+  case "$err" in *"not permitted"*) return 0 ;; esac
+  return 1
 }
 
 # True when the main script that started this guard is gone. A guard that keeps

@@ -81,32 +81,21 @@ LOCK_DIR="/tmp/vpn-coexisting/run.lock"
 # shellcheck disable=SC1091  # the shared library sits next to this script
 source ./vpn-coexisting-shared.sh
 
-# ===== Validate the channel, then source its module =====
-case "$CHANNEL" in
-  brook|tailscale) ;;
-  *)
-    if [ -n "$CHANNEL" ]; then
-      err "Unknown channel: $CHANNEL"
-    else
-      err "No channel given"
-    fi
-    usage
-    exit 1 ;;
-esac
-# shellcheck disable=SC1090  # the channel name is validated just above
-source "./channels/$CHANNEL.sh"
-
 # Legacy state dirs of the pre-single-entry checkouts. A live run there must block
 # this one (its guards would fight ours over the same routes); the
 # stale leftovers of dead runs are swept in step 0
 LEGACY_STATE_DIRS=("/tmp/aws-vpn-proxy" "/tmp/aws-vpn-proxy-tailscale")
 
 # ===== --status: ask without touching anything (no root needed) =====
+# Works against a root run: the lock is kept world-readable (acquire_coexisting_lock),
+# and liveness uses _pid_alive, which counts EPERM (the run's root process) as alive
 if [ "$ACTION" = status ]; then
   RUN_PID=""
   [ -f "$LOCK_DIR/pid" ] && RUN_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
-  if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
-    ok "multiple-vpn-coexisting is running: channel $CHANNEL (PID $RUN_PID)"
+  if [ -n "$RUN_PID" ] && _pid_alive "$RUN_PID"; then
+    RUN_CHANNEL=""
+    [ -f "$LOCK_DIR/channel" ] && RUN_CHANNEL=$(cat "$LOCK_DIR/channel" 2>/dev/null || true)
+    ok "multiple-vpn-coexisting is running: PID $RUN_PID${RUN_CHANNEL:+, channel $RUN_CHANNEL}"
     show_coexisting_status
     exit 0
   fi
@@ -145,6 +134,22 @@ if [ "$ACTION" = stop ]; then
   fi
   exit 0
 fi
+
+# ===== Validate the channel, then source its module =====
+# (after --status/--stop: those two act on the shared run and need no channel)
+case "$CHANNEL" in
+  brook|tailscale) ;;
+  *)
+    if [ -n "$CHANNEL" ]; then
+      err "Unknown channel: $CHANNEL"
+    else
+      err "No channel given"
+    fi
+    usage
+    exit 1 ;;
+esac
+# shellcheck disable=SC1090  # the channel name is validated just above
+source "./channels/$CHANNEL.sh"
 
 # ===== Initialization =====
 init_coexisting

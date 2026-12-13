@@ -414,5 +414,11 @@ is "a live main keeps the guard running"              "$(MAIN_PID=$$; main_gone 
 is "a dead main is detected"                          "$(MAIN_PID=999999; main_gone && echo died || echo runs)" "died"
 
 echo ""
+echo "== _pid_alive: --status sees a root run without sudo =="
+false & DEAD_PID=$!; wait "$DEAD_PID" 2>/dev/null
+is "our own shell counts as alive"        "$(_pid_alive $$ && echo yes || echo no)" "yes"
+is "a reaped PID does not"                "$(_pid_alive "$DEAD_PID" && echo yes || echo no)" "no"
+
+echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

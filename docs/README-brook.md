@@ -132,6 +132,9 @@ is actually responsible for, see FAQ Q3.)
    client (otherwise its MagicDNS `100.100.100.100` can't resolve RDS and reports
    SERVFAIL). Tailscale itself can stay on all the time
 5. The brook server on the VPS is running normally (v20260101)
+6. **python3** on PATH — the script parses the DNS-over-HTTPS JSON replies with it
+   (ships with the Xcode Command Line Tools; the script checks for it at startup and
+   fails fast with a clear message when it is missing)
 
 ### Quick start
 
@@ -415,6 +418,7 @@ queried; the daemon just re-checks the interface.
 | `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp resolver dir; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
 | `./tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where every protected route goes, and what a round is allowed to cost (every command mocked or counted, each round under `set -euo pipefail` like the real guard; no root, no system changes), run with `bash tests/test_route_guard.sh` |
 | `./tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: a mock monitor plus one scenario against the real `route monitor` — an unprivileged lookup miss reports on the routing socket; no root, no system changes), run with `bash tests/test_route_events.sh` |
+| `./tests/test_tailscale_channel.sh` | unit tests for the tailscale channel module: CGNAT interface detection + server-route withdrawal (mocked `ifconfig`; ssh runs the remote script locally against a fake `tailscale`; no root, no system changes), run with `bash tests/test_tailscale_channel.sh` |
 | `./multiple-vpn-coexisting.sh` | the single entry point: one lifecycle — arguments, root check, shared run lock, traps, step 0, guards, status display, `--status` / `--stop`; `--channel brook` selects this variant |
 | `./channels/brook.sh` | the brook channel module (sourceable): endpoint/bypass guards, endpoint discovery, the proxy steps behind the channel_* interface |
 | `/tmp/vpn-coexisting/brook/` | this channel's runtime state directory (PID files, logs, resolved IPs; the run lock is shared, at `/tmp/vpn-coexisting/run.lock`) |

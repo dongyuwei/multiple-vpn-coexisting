@@ -103,6 +103,16 @@ BYPASS_IPS_FILE="$STATE_DIR/bypass_ips"
 # `|| true`: the guard runs under set -e; a failing netstat must not kill it
 _route_table_refresh() { ROUTE_TABLE=$(netstat -rn -f inet 2>/dev/null) || true; }
 
+# Delete EVERY route for host $1 (up to 8: the client's anti-loop entry and ours can
+# coexist, and `route get` shows only one), leaving how many were deleted in PURGED_N
+purge_host_routes() {
+  PURGED_N=0
+  while [ "$PURGED_N" -lt 8 ] && route -n delete -host "$1" 2>/dev/null; do
+    PURGED_N=$((PURGED_N + 1))
+  done
+  return 0
+}
+
 # For destination $1 (an IP, or a CIDR such as 0/1), fill from the round's snapshot:
 #   ROUTE_ROWS    every distinct "<iface>|<gw>" row carrying it, "|"-delimited (an
 #                 interface route's "link#N" gateway → "-"), e.g. "|en0|192.0.2.1|"
@@ -164,19 +174,16 @@ _known_touch() {
 }
 
 pin_endpoint_route() {  # $1 = ip; ensures exactly ONE /32 for it, on $TUN_IF
-  local ip="$1" was n
+  local ip="$1" was
   _route_scan "$ip"
   # No-op only when the table carries exactly our route (no foreign duplicates)
   [ "$ROUTE_IFACES" = "|$TUN_IF|" ] && return 0
   was=$(route -n get "$ip" 2>/dev/null | awk '/interface/{print $2}' || true)
   # Purge EVERY route for this destination before pinning: the client's anti-loop entry
   # coexists with ours and `route get` may show either — only a full purge converges
-  n=0
-  while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
-    n=$((n + 1))
-  done
+  purge_host_routes "$ip"
   if route -n add -host "$ip" -interface "$TUN_IF" 2>/dev/null; then
-    echo "[$(date +%H:%M:%S)] 🔄 Pinned endpoint route: $ip -> $TUN_IF (was: ${was:-none}, purged $n)"
+    echo "[$(date +%H:%M:%S)] 🔄 Pinned endpoint route: $ip -> $TUN_IF (was: ${was:-none}, purged $PURGED_N)"
     echo "$ip" >> "$RESOLVED_IPS_FILE" 2>/dev/null || true
     # the pool file is _known_touch's business: a re-pin is no evidence the IP was
     # re-resolved, and refreshing the stamp here would keep a retired IP alive
@@ -286,25 +293,22 @@ brook_peer_ips() {  # established remote peers of whatever listens on the brook 
 
 # Drop every pin we own: used when nothing captures the upstream any more
 _release_bypass_pins() {
-  local ip key n
+  local ip key
   # Nothing learned yet is the normal state right after startup (brook may hold no
   # upstream socket at that moment); without this check every round would log a failed
   # redirection until something is learned
   [ -s "$BYPASS_IPS_FILE" ] || return 0
   while read -r ip key; do
     [ -n "$ip" ] && [ "$key" != "-" ] || continue
-    n=0
-    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
-      n=$((n + 1))
-    done
+    purge_host_routes "$ip"
     _bypass_record "$ip" "-"
-    [ "$n" -gt 0 ] && echo "[$(date +%H:%M:%S)] ♻️ Released brook bypass: $ip (no full-tunnel capture; the default route applies)"
+    [ "$PURGED_N" -gt 0 ] && echo "[$(date +%H:%M:%S)] ♻️ Released brook bypass: $ip (no full-tunnel capture; the default route applies)"
   done < "$BYPASS_IPS_FILE"
   return 0
 }
 
 repin_bypass_routes() {
-  local ip recorded captured was n
+  local ip recorded captured was
   _BYPASS_LEARN_EVERY_ROUND=0
   _def1_active && captured=0 || captured=1
   # Learn brook's upstream peers at a slow cadence: lsof is by far the most expensive
@@ -335,10 +339,7 @@ repin_bypass_routes() {
     # Fresh = exactly one row, on this very path, pinned on the path as it is NOW
     [ "$ROUTE_ROWS" = "|$DEFAULT_IFC|$DEFAULT_GW|" ] && [ "$recorded" = "$BYPASS_KEY" ] && continue
     was="${ROUTE_ROWS#|}"; was="${was%|}"
-    n=0
-    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
-      n=$((n + 1))
-    done
+    purge_host_routes "$ip"
     if [ "$DEFAULT_GW" = "-" ]; then
       route -n add -host "$ip" -interface "$DEFAULT_IFC" 2>/dev/null || continue
     else
@@ -355,13 +356,10 @@ repin_bypass_routes() {
 # routes owned by someone else
 delete_bypass_routes() {
   [ -f "$BYPASS_IPS_FILE" ] || return 0
-  local ip key n
+  local ip key
   while read -r ip key; do
     [ -n "$ip" ] && [ "$key" != "-" ] || continue
-    n=0
-    while [ "$n" -lt 8 ] && route -n delete -host "$ip" 2>/dev/null; do
-      n=$((n + 1))
-    done
+    purge_host_routes "$ip"
   done < "$BYPASS_IPS_FILE"
   rm -f "$BYPASS_IPS_FILE"
 }
@@ -451,6 +449,7 @@ coexisting_guard_hook() {
 channel_check_deps() {
   [ -x "$SING_BOX" ] || { err "sing-box not found: $SING_BOX"; exit 1; }
   [ -f "$CONFIG" ] || { err "config not found: $CONFIG"; exit 1; }
+  command -v python3 >/dev/null 2>&1 || { err "python3 not found (needed to parse the DNS JSON; install the Command Line Tools)"; exit 1; }
   # Check that brook is listening on 1080
   if ! nc -z -w 2 127.0.0.1 1080 2>/dev/null; then
     err "brook socks5 port 1080 is not listening. Start Brook first."
@@ -462,14 +461,11 @@ channel_check_deps() {
 # Step-0 stale-state cleanup specific to this channel (idempotent)
 channel_step0_extra() {
   kill_from_pidfile "$ENDPOINT_GUARD_PID_FILE" "endpoint guard daemon"
+  kill_from_pidfile "$SINGBOX_PID_FILE" "sing-box"   # the previous run's own record, if it left one
   delete_bypass_routes  # bypass routes left over from an abnormal exit
+  # An orphan sing-box with no pidfile (its run was killed -9 before writing one)
   OLD_SB=$(pgrep -f "sing-box run -c $CONFIG" 2>/dev/null || true)
-  if [ -n "$OLD_SB" ]; then
-    warn "Found an old sing-box process (PID $OLD_SB), stopping it first"
-    kill "$OLD_SB" 2>/dev/null || true
-    sleep 1
-    kill -9 "$OLD_SB" 2>/dev/null || true
-  fi
+  kill_pid "$OLD_SB" "old sing-box process"
   log "Cleaning up old routes pointing at $TUN_IF..."
   netstat -rn -f inet 2>/dev/null | awk -v tun="$TUN_IF" 'NR>2 && $1 !~ /^(default|default-link)/ && $4==tun {print $1}' | while read -r dest; do
     case "$dest" in
@@ -503,17 +499,7 @@ channel_cleanup_extra() {
   delete_bypass_routes
 
   # Stop sing-box
-  if [ -f "$SINGBOX_PID_FILE" ]; then
-    SB_PID=$(cat "$SINGBOX_PID_FILE" 2>/dev/null || true)
-    if [ -n "$SB_PID" ] && kill -0 "$SB_PID" 2>/dev/null; then
-      log "Stopping sing-box (PID $SB_PID)..."
-      kill "$SB_PID" 2>/dev/null || true
-      sleep 1
-      kill -9 "$SB_PID" 2>/dev/null || true
-      ok "sing-box stopped"
-    fi
-    rm -f "$SINGBOX_PID_FILE"
-  fi
+  kill_from_pidfile "$SINGBOX_PID_FILE" "sing-box"
 
   # Clean up leftover routes pointing at utun101
   netstat -rn -f inet 2>/dev/null | awk -v tun="$TUN_IF" 'NR>2 && $1 !~ /^(default|default-link)/ && $4==tun {print $1}' | while read -r dest; do

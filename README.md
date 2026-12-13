@@ -84,6 +84,7 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | `tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and DNS guard (`bash tests/test_dns_guard.sh`) |
 | `tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where each protected route goes, and what a round is allowed to cost (`bash tests/test_route_guard.sh`) |
 | `tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: mock monitor + one scenario against the real `route monitor`; `bash tests/test_route_events.sh`) |
+| `tests/test_tailscale_channel.sh` | unit tests for the tailscale channel: CGNAT interface detection + server-route withdrawal (mocked `ifconfig`; ssh runs the remote script locally against a fake `tailscale`; `bash tests/test_tailscale_channel.sh`) |
 
 ## Documentation
 
@@ -175,6 +176,7 @@ sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn  
 | `tests/test_dns_guard.sh` | 共享库 GP 接口探测 + DNS 守护的单元测试（`bash tests/test_dns_guard.sh`） |
 | `tests/test_route_guard.sh` | 共享库路由守护单轮的单元测试：每条保护路由落到哪个接口、一轮允许多少开销（`bash tests/test_route_guard.sh`） |
 | `tests/test_route_events.sh` | 守护对路由表变化等待逻辑的单元测试（`wait_route_event`：mock 监听 + 一条真实 `route monitor` 场景；`bash tests/test_route_events.sh`） |
+| `tests/test_tailscale_channel.sh` | tailscale 方案 CGNAT 接口探测 + 服务端路由撤回的单元测试（mock `ifconfig`；ssh 在本地直跑远端脚本、对着假 `tailscale`；`bash tests/test_tailscale_channel.sh`） |
 
 ## 文档
 
