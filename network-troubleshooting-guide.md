@@ -184,8 +184,8 @@ curl -v https://some-domain
 openssl s_client -connect some-IP:443
 
 # Read the application logs
-tail -f /tmp/aws-vpn-proxy/singbox.log
-tail -f /tmp/aws-vpn-proxy/route_guard.log
+tail -f /tmp/vpn-coexisting/brook/singbox.log
+tail -f /tmp/vpn-coexisting/brook/route_guard.log
 ```
 
 ### Decision logic
@@ -268,7 +268,7 @@ diff /tmp/route-normal.txt /tmp/route-bad.txt
 ### Watch where traffic actually goes
 The sing-box log shows whether traffic passed through the proxy:
 ```bash
-tail -f /tmp/aws-vpn-proxy/singbox.log
+tail -f /tmp/vpn-coexisting/brook/singbox.log
 # look for "outbound/brook-proxy" (went through the proxy)
 # vs "outbound/direct" (didn't; possibly hijacked by another route)
 ```

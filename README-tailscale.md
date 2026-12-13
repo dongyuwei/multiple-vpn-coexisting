@@ -247,19 +247,20 @@ After startup, open the **AWS VPN Client** and connect.
 | Step 4 UDP probe gets no response | the endpoint may have tls-crypt enabled (silent drop); defer to the actual VPN Client connection |
 | Lag once the VPN connects | Tailscale MTU 1280 with double encapsulation; add `mssfix` to the OpenVPN config |
 | RDS "Unknown host" | Tailscale DNS not disabled, or system DNS hijacked by GP |
-| RDS "Connection reset" | GP subnet conflict; check `/tmp/aws-vpn-proxy-tailscale/route_guard.log` |
+| RDS "Connection reset" | GP subnet conflict; check `/tmp/vpn-coexisting/tailscale/route_guard.log` |
 
 ### Viewing logs
 
 ```bash
-tail -f /tmp/aws-vpn-proxy-tailscale/route_guard.log   # route guard
-tail -f /tmp/aws-vpn-proxy-tailscale/dns_guard.log     # DNS guard
+tail -f /tmp/vpn-coexisting/tailscale/route_guard.log   # route guard
+tail -f /tmp/vpn-coexisting/tailscale/dns_guard.log     # DNS guard
 ```
 
 ## Notes
 
-- **Mutually exclusive with the brook variant**: the two schemes fight over the same
-  protected routes and /etc/hosts; the script checks the other's run lock and refuses to start
+- **Mutually exclusive with the brook variant**: both channels share one run lock
+  (`/tmp/vpn-coexisting/run.lock`), so exactly one variant — of either channel — can
+  run at a time; the entry refuses any second start structurally
 - **Endpoint IPs change**: re-running the script completes the whole
   "resolve → advertise → auto-approve → take effect" loop automatically
 - **`kill -9` safe**: an abnormal exit that didn't withdraw server routes is handled —
@@ -274,8 +275,9 @@ tail -f /tmp/aws-vpn-proxy-tailscale/dns_guard.log     # DNS guard
 |---|---|
 | `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
-| `./multiple-vpn-coexisting-tailscale.sh` | one-command startup script (Tailscale proxy scheme; ssh batch resolution + advertise-routes management + UDP probe + route/DNS guards + run lock + trap cleanup) |
-| `/tmp/aws-vpn-proxy-tailscale/` | runtime state directory (PID files, logs, resolved IPs, this run's advertised list, run lock) |
+| `./multiple-vpn-coexisting-tailscale.sh` | thin wrapper: forwards to `multiple-vpn-coexisting.sh --channel tailscale` |
+| `./multiple-vpn-coexisting.sh` / `./channels/tailscale.sh` | the single entry point (one lifecycle + shared run lock + `--status` / `--stop`) and the tailscale channel module (ssh batch resolution + advertise-routes management + UDP probe behind the channel_* interface) |
+| `/tmp/vpn-coexisting/tailscale/` | this channel's runtime state directory (PID files, logs, resolved IPs, this run's advertised list; the run lock is shared, at `/tmp/vpn-coexisting/run.lock`) |
 
 > The `./sing-box` binary and `./sing-box-aws-vpn.json` config are no longer needed (used
 > by the brook variant only).

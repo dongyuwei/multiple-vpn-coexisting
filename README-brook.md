@@ -429,8 +429,10 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 | `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp hosts file; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
 | `./tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where every protected route goes, and what a round is allowed to cost (every command mocked or counted, each round under `set -euo pipefail` like the real guard; no root, no system changes), run with `bash tests/test_route_guard.sh` |
 | `./tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: a mock monitor plus one scenario against the real `route monitor` — an unprivileged lookup miss reports on the routing socket; no root, no system changes), run with `bash tests/test_route_events.sh` |
-| `./multiple-vpn-coexisting-brook.sh` | one-command startup script (brook + sing-box proxy scheme; dynamic IP resolution + config generation + route addition + route guard + DNS guard + run lock + trap cleanup) |
-| `/tmp/aws-vpn-proxy/` | runtime state directory (PID files, logs, resolved IPs, run lock) |
+| `./multiple-vpn-coexisting-brook.sh` | thin wrapper: forwards to `multiple-vpn-coexisting.sh --channel brook` (same invocations as always) |
+| `./multiple-vpn-coexisting.sh` | the single entry point: one lifecycle — arguments, root check, shared run lock, traps, step 0, guards, status display, `--status` / `--stop` |
+| `./channels/brook.sh` | the brook channel module (sourceable): endpoint/bypass guards, endpoint discovery, the proxy steps behind the channel_* interface |
+| `/tmp/vpn-coexisting/brook/` | this channel's runtime state directory (PID files, logs, resolved IPs; the run lock is shared, at `/tmp/vpn-coexisting/run.lock`) |
 
 ## Notes
 
@@ -471,8 +473,9 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
   hardcoded anymore; a different connection order still adapts automatically
 - **Tencent Cloud OpenVPN**: interface detected automatically via logs; fully
   independent of this scheme, can be used at the same time
-- **Run lock**: `/tmp/aws-vpn-proxy/run.lock` (atomic `mkdir` lock) prevents two
-  instances at once; a stale lock is reclaimed automatically once its holder dies
+- **Run lock**: `/tmp/vpn-coexisting/run.lock` (atomic `mkdir` lock) is shared by
+  both channels — exactly one variant at a time; a stale lock is reclaimed
+  automatically once its holder dies
 - **Tailscale**: just uncheck "Use Tailscale DNS settings" in the Mac client; Tailscale
   itself can stay on and doesn't affect IP connectivity
 - **GlobalProtect full-tunnel mode**: GP is Full Tunnel and grabs the default route. But
@@ -485,7 +488,7 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 |---|---|
 | AWS VPN won't connect | whether sing-box is running, whether the endpoint IP routes point at utun101, whether brook (1080) is healthy |
 | RDS "Unknown host" | Tailscale DNS not disabled, or system DNS hijacked by GP |
-| RDS "Connection reset" | a GP subnet conflict is stealing RDS traffic; check the route guard log `/tmp/aws-vpn-proxy/route_guard.log` |
+| RDS "Connection reset" | a GP subnet conflict is stealing RDS traffic; check the route guard log `/tmp/vpn-coexisting/brook/route_guard.log` |
 | Tencent Cloud DB unreachable | whether the DB IP's /32 route was stolen by GP; add a host route manually or configure `:tencent` in `PINNED_PROTECTED_ROUTES` |
 | Leftover routes after the script exits | restarting the script cleans them up; or manually `sudo route -n delete -host <IP>` |
 
@@ -493,13 +496,13 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 
 ```bash
 # sing-box log
-tail -f /tmp/aws-vpn-proxy/singbox.log
+tail -f /tmp/vpn-coexisting/brook/singbox.log
 
 # Route guard log (whether conflicts are being repaired)
-tail -f /tmp/aws-vpn-proxy/route_guard.log
+tail -f /tmp/vpn-coexisting/brook/route_guard.log
 
 # DNS guard log (whether /etc/hosts is being updated)
-tail -f /tmp/aws-vpn-proxy/dns_guard.log
+tail -f /tmp/vpn-coexisting/brook/dns_guard.log
 ```
 
 ### Manually cleaning /etc/hosts leftovers

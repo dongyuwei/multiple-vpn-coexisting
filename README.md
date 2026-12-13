@@ -75,9 +75,12 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 
 | File | Purpose |
 |---|---|
-| `multiple-vpn-coexisting-brook.sh` | brook + sing-box proxy variant; without `--proxy-for-aws-vpn` it only manages coexistence |
-| `multiple-vpn-coexisting-tailscale.sh` | Tailscale subnet-routes proxy variant (dependency-free on the Mac) |
-| `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, run lock |
+| `multiple-vpn-coexisting.sh` | the single entry point: one lifecycle (lock, traps, step 0, guards, status, `--status` / `--stop`) + `--channel brook\|tailscale` |
+| `multiple-vpn-coexisting-brook.sh` | thin wrapper: forwards to the entry with the brook channel preselected |
+| `multiple-vpn-coexisting-tailscale.sh` | thin wrapper: forwards to the entry with the tailscale channel preselected |
+| `channels/brook.sh` | brook channel module: sing-box + brook endpoint/bypass guards, endpoint discovery |
+| `channels/tailscale.sh` | tailscale channel module: SG-node ssh, advertise-routes, UDP handshake probe |
+| `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, routing-table event wait, run lock |
 | `config.sh.example` | template for `config.sh` — your private network config (gitignored, never committed) |
 | `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
 | `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
@@ -163,9 +166,12 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 
 | 文件 | 作用 |
 |---|---|
-| `multiple-vpn-coexisting-brook.sh` | brook + sing-box 代理方案；不带 `--proxy-for-aws-vpn` 时只做共存管理 |
-| `multiple-vpn-coexisting-tailscale.sh` | Tailscale subnet routes 代理方案（Mac 端零依赖） |
-| `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、运行锁 |
+| `multiple-vpn-coexisting.sh` | 单一入口：一套生命周期（锁、trap、step 0、守护、状态、`--status` / `--stop`）+ `--channel brook\|tailscale` |
+| `multiple-vpn-coexisting-brook.sh` | 薄包装：转发到入口，预选 brook 通道 |
+| `multiple-vpn-coexisting-tailscale.sh` | 薄包装：转发到入口，预选 tailscale 通道 |
+| `channels/brook.sh` | brook 通道模块：sing-box + brook 的 endpoint/旁路守护与 IP 发现 |
+| `channels/tailscale.sh` | tailscale 通道模块：SG 节点 ssh、advertise-routes、UDP 握手探测 |
+| `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、路由表事件等待、运行锁 |
 | `config.sh.example` | `config.sh` 的模板——你的私有网络配置（gitignore，不入库） |
 | `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
 | `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |

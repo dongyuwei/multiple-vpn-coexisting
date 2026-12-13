@@ -20,10 +20,12 @@
 | 二.5 sing-box 配置运行时改写 | ✅ 已整步删除 | `de971e3` |
 | 二.6 `/etc/resolver` DNS 守护 | ✅ 已实现，默认关闭（hosts 模式不变）；需真机验证 | `0a0ef88` |
 | 二.7 测试入口 + CI | ✅ `tests/run.sh` + GitHub Actions | `a959cf7` |
-| 二.1 单一入口 + 通道模块 | ⏸ 留到真机验证之后（理由见下） | — |
-| 二.2 模块拆分、显式快照、主进程看护、`status` / `stop` | ⏸ 未动 | — |
+| 二.1 单一入口 + 通道模块 | ✅ 真机验证 8/8 通过后落地 | `df6a5b7` `2e5f9a7` `7ee00dd` |
+| 二.2 主进程看护 + `status` / `stop` | ✅（`main_gone` 孤儿检查 + 两个子命令） | `fb47a61` |
+| 二.2 模块拆分、显式快照 | ◐ 通道接口已把大头隔离；库内进一步拆分收益变小，暂缓 | — |
 | 二.3 按 TTL 安排域名解析 | ⏸ 未动（现在每轮一次 dig，开销已很小） | — |
-| 二.5 状态目录挪出 `/tmp` | ⏸ 未动（涉及旧目录迁移） | — |
+| 二.5 状态目录挪出 `/tmp` | ◐ 集中到 `/tmp/vpn-coexisting/<channel>` + 遗留目录清理；彻底挪出 `/tmp` 未做 | `7ee00dd` |
+| 配置文件合并为默认入库（收尾清理） | ✅ `.example`/`.orig` 删除，真实 IP 未入库 | `d0cad9e` |
 
 顺带修掉的两个原计划没写到的问题：
 
@@ -35,9 +37,10 @@
   的 `set -euo pipefail`，空配置会直接杀死守护轮。所有配置数组循环已加固（`91a89bc`，
   测试抓到）。
 
-**为什么单一入口大重构（二.1 / 二.2）留到验证之后**：它要重写的 `cleanup()`、step 0
-和生命周期恰恰是唯一没有测试覆盖的部分，而这套脚本明早就要用来连真实的 VPN。在没
-有真机验证网的情况下重写生命周期，风险收益不成比例。
+**关于"为什么当初把单一入口留到验证之后"**：它重写的 `cleanup()`、step 0 和生命周
+期恰恰是唯一没有测试覆盖的部分。真机验证 8/8 通过后，重构按四个独立可回退的提交落
+地（通道提取 ×2 → 入口 + wrapper → 看护与子命令），每一步提交时全套单元测试都是绿
+的。剩下需要真机确认的项见清单第 10–13 步。
 
 ### 明早手工验证清单
 
@@ -47,13 +50,17 @@
 |---|---|---|---|
 | 1 | `sudo bash ./multiple-vpn-coexisting-brook.sh`（不带参数），记下启动打印的 PID，另开终端 `sudo kill <PID>` | **立即**打印 cleanup 日志并退出；`route` 表和 `/etc/hosts` 无残留（Ctrl+C 路径顺带也就验了） | `e00c7d2` |
 | 2 | 脚本 1 运行中，另开终端 `sudo bash ./multiple-vpn-coexisting-tailscale.sh` | 立刻拒绝并提示 brook 正在运行；反过来（先 tailscale 后 brook）也一样 | `f9ddeaf` |
-| 3 | 脚本运行中且任一 VPN 已连：`tail -f /tmp/aws-vpn-proxy/route_guard.log`，然后故意 `sudo route -n add -host <某受保护条目的IP> -interface lo0` | **约 1 秒内**出现 `🔄 Repaired protected route: <IP> ... -> <正确接口>`（原来最多等 5 秒；空闲时日志安静，兜底轮询 30 秒一轮且无输出） | `ccc5e80` |
-| 4 | GP 连接后：`route -n get <GP 内网域名的 IP>` | 接口 = GP 的 utun（修复前该条目永远不会被钉上）；脚本退出日志里有 `Deleted protected route ... (recorded)`；`/tmp/aws-vpn-proxy/protected_routes.pinned` 在运行期间存在 | `91a89bc` |
-| 5 | `sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn`，连 AWS VPN，`tail -f /tmp/aws-vpn-proxy/endpoint_guard.log` | 客户端每次 (re)connect 抢走 endpoint 路由后**约 1 秒内**出现 `Pinned endpoint route`（原来最多 2 秒；观察 SSO 登录是否稳定） | `ccc5e80` |
+| 3 | 脚本运行中且任一 VPN 已连：`tail -f /tmp/vpn-coexisting/brook/route_guard.log`，然后故意 `sudo route -n add -host <某受保护条目的IP> -interface lo0` | **约 1 秒内**出现 `🔄 Repaired protected route: <IP> ... -> <正确接口>`（原来最多等 5 秒；空闲时日志安静，兜底轮询 30 秒一轮且无输出） | `ccc5e80` |
+| 4 | GP 连接后：`route -n get <GP 内网域名的 IP>` | 接口 = GP 的 utun（修复前该条目永远不会被钉上）；脚本退出日志里有 `Deleted protected route ... (recorded)`；`/tmp/vpn-coexisting/brook/protected_routes.pinned` 在运行期间存在 | `91a89bc` |
+| 5 | `sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn`，连 AWS VPN，`tail -f /tmp/vpn-coexisting/brook/endpoint_guard.log` | 客户端每次 (re)connect 抢走 endpoint 路由后**约 1 秒内**出现 `Pinned endpoint route`（原来最多 2 秒；观察 SSO 登录是否稳定） | `ccc5e80` |
 | 6 | 第 5 步启动前后对比 `sing-box-aws-vpn.json` 的 mtime 和内容 | 文件不再被改写（`.orig` 也不再更新）；sing-box 正常启动、VPN 正常连。若异常：把 `ip_cidr` 规则从模板加回即可回退（旧规则无害） | `de971e3` |
-| 7 | `cat /tmp/aws-vpn-proxy/endpoint_ips.known` | 每行 `<ip> <epoch时间戳>`；连跑几天后不再被解析的旧 IP 会消失（默认 7 天过期） | `52a8617` |
+| 7 | `cat /tmp/vpn-coexisting/brook/endpoint_ips.known` | 每行 `<ip> <epoch时间戳>`；连跑几天后不再被解析的旧 IP 会消失（默认 7 天过期） | `52a8617` |
 | 8 | 可选：`config.sh` 加一行 `GP_DNS_GUARD_MODE="resolver"` 重启；GP 连接后看 `/etc/resolver/<内部域名>` 文件，用 `dscacheutil -q host -a name <该域下任意主机名>` 验证解析 | 文件存在、解析正常（整域生效，不再限于列出的主机名）；GP 断开后文件消失。任何不对劲：删掉那一行即回退 hosts 模式 | `0a0ef88` |
 | 9 | push 之后看 GitHub Actions | macos runner 上 shellcheck + 全部测试绿（CI 无法本地验证；第一次可能要在仓库设置里启用 Actions） | `a959cf7` |
+| 10 | 单一入口基本回归：`sudo bash ./multiple-vpn-coexisting-brook.sh`（wrapper）与 `sudo bash ./multiple-vpn-coexisting.sh --channel brook`（直连）各跑一次，Ctrl+C | 行为与之前一致；状态目录在 `/tmp/vpn-coexisting/brook/`（日志路径变了）；不带 `--channel` 或给错通道时打印 usage 并退出 | `7ee00dd` |
+| 11 | 运行中另开终端：`bash ./multiple-vpn-coexisting.sh --channel brook --status`（**无需 sudo**），再 `sudo bash ... --stop` | `--status` 显示运行中（PID + VPN 状态）；`--stop` 停掉并清理，路由/hosts 无残留 | `fb47a61` |
+| 12 | 共享锁互斥：运行 brook 后启动 tailscale（或反向），以及重复启动同一通道 | 一律立刻拒绝（同一把锁，结构性互斥） | `7ee00dd` |
+| 13 | 升级后第一次启动 | 日志出现 `Swept the legacy state directory /tmp/aws-vpn-proxy...`（旧目录的陈旧 pid/锁被清理，日志保留）；若旧版本还在运行则先拒绝 | `7ee00dd` |
 
 ## 总评
 
