@@ -1,6 +1,6 @@
 # AWS VPN Proxy & Multi-VPN Coexistence
 
-Created by GLM5.2, reviewed/refactored by Kimi K3 and GLM5.3
+Created by GLM5.2, reviewed/refactored by Kimi K3, GLM5.3/GLM5.4, and Qwen4-35B-A3b.
 
 ## The Problem
 

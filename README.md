@@ -70,22 +70,6 @@ Client's SSO login now goes through.
 **Recommended connection order**: GP (if any) → this script → AWS VPN Client + Tencent
 Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 
-## Repository layout
-
-| File | Purpose |
-|---|---|
-| `multiple-vpn-coexisting.sh` | the single entry point: one lifecycle (lock, traps, step 0, guards, status, `--status` / `--stop`) + `--channel brook\|tailscale` |
-| `channels/brook.sh` | brook channel module: sing-box + brook endpoint/bypass guards, endpoint discovery |
-| `channels/tailscale.sh` | tailscale channel module: SG-node ssh, advertise-routes, UDP handshake probe |
-| `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, routing-table event wait, run lock |
-| `config.sh.example` | template for `config.sh` — your private network config (gitignored, never committed) |
-| `tests/test_netbird.sh` | unit tests for the NetBird-first routing (`bash tests/test_netbird.sh`) |
-| `tests/test_endpoint_guard.sh` | unit tests for the brook variant's endpoint + brook-bypass route guard (`bash tests/test_endpoint_guard.sh`) |
-| `tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and DNS guard (`bash tests/test_dns_guard.sh`) |
-| `tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where each protected route goes, and what a round is allowed to cost (`bash tests/test_route_guard.sh`) |
-| `tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: mock monitor + one scenario against the real `route monitor`; `bash tests/test_route_events.sh`) |
-| `tests/test_tailscale_channel.sh` | unit tests for the tailscale channel: CGNAT interface detection + server-route withdrawal (mocked `ifconfig`; ssh runs the remote script locally against a fake `tailscale`; `bash tests/test_tailscale_channel.sh`) |
-
 ## Documentation
 
 All deeper documentation lives in [docs/](docs/):
@@ -161,22 +145,6 @@ sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn  
 
 **推荐连接顺序**：GP（如有）→ 本脚本 → AWS VPN Client + 腾讯云 OpenVPN。顺序乱了，
 守护进程也会自动修复冲突。
-
-## 仓库结构
-
-| 文件 | 作用 |
-|---|---|
-| `multiple-vpn-coexisting.sh` | 单一入口：一套生命周期（锁、trap、step 0、守护、状态、`--status` / `--stop`）+ `--channel brook\|tailscale` |
-| `channels/brook.sh` | brook 通道模块：sing-box + brook 的 endpoint/旁路守护与 IP 发现 |
-| `channels/tailscale.sh` | tailscale 通道模块：SG 节点 ssh、advertise-routes、UDP 握手探测 |
-| `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、路由表事件等待、运行锁 |
-| `config.sh.example` | `config.sh` 的模板——你的私有网络配置（gitignore，不入库） |
-| `tests/test_netbird.sh` | NetBird 优先路由的单元测试（`bash tests/test_netbird.sh`） |
-| `tests/test_endpoint_guard.sh` | brook 方案端点路由守卫 + brook 上游旁路守卫的单元测试（`bash tests/test_endpoint_guard.sh`） |
-| `tests/test_dns_guard.sh` | 共享库 GP 接口探测 + DNS 守护的单元测试（`bash tests/test_dns_guard.sh`） |
-| `tests/test_route_guard.sh` | 共享库路由守护单轮的单元测试：每条保护路由落到哪个接口、一轮允许多少开销（`bash tests/test_route_guard.sh`） |
-| `tests/test_route_events.sh` | 守护对路由表变化等待逻辑的单元测试（`wait_route_event`：mock 监听 + 一条真实 `route monitor` 场景；`bash tests/test_route_events.sh`） |
-| `tests/test_tailscale_channel.sh` | tailscale 方案 CGNAT 接口探测 + 服务端路由撤回的单元测试（mock `ifconfig`；ssh 在本地直跑远端脚本、对着假 `tailscale`；`bash tests/test_tailscale_channel.sh`） |
 
 ## 文档
 
