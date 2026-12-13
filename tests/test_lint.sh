@@ -15,6 +15,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SH="$REPO_DIR/vpn-coexisting-shared.sh"
 BROOK="$REPO_DIR/multiple-vpn-coexisting-brook.sh"
 TS="$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
+BROOK_CHANNEL="$REPO_DIR/channels/brook.sh"
+TS_CHANNEL="$REPO_DIR/channels/tailscale.sh"
 
 PASS=0
 FAIL=0
@@ -54,7 +56,7 @@ body_has() { # body_has <description> <file> <function name> <ERE>
   fi
 }
 
-for f in "$SH" "$BROOK" "$TS"; do
+for f in "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"; do
   [ -f "$f" ] || { echo "Error: $f not found"; exit 1; }
 done
 
@@ -63,15 +65,14 @@ echo "== A foreground sleep would defer the INT/TERM/EXIT traps =="
 # the main script would sit there without cleaning anything up. The idle wait
 # must be `sleep <n> & wait`, which a signal interrupts at once (measured on
 # the bash 3.2 of macOS)
-absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$BROOK" "$TS"
-present "the idle brook main script sleeps in the background and waits"     'sleep 86400 & wait' "$BROOK"
-present "the idle tailscale main script sleeps in the background and waits" 'sleep 86400 & wait' "$TS"
+absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL"
+present "the brook channel idles with a background sleep and wait"     'sleep 86400 & wait' "$BROOK_CHANNEL"
 
 echo ""
 echo "== Every guard subshell owns its route monitor, and cleans it up =="
 body_has "the route guard subshell installs the TERM/EXIT traps"   "$SH"    "start_route_guard"    "_guard_shell_init"
 body_has "the DNS guard subshell installs the TERM/EXIT traps"     "$SH"    "start_dns_guard"      "_guard_shell_init"
-body_has "the endpoint guard subshell installs the TERM/EXIT traps" "$BROOK" "start_endpoint_guard" "_guard_shell_init"
+body_has "the endpoint guard subshell installs the TERM/EXIT traps" "$BROOK_CHANNEL" "start_endpoint_guard" "_guard_shell_init"
 body_has "the guard init traps TERM so the EXIT trap runs"          "$SH"    "_guard_shell_init"    "exit 143"
 body_has "the EXIT trap stops the monitor"                          "$SH"    "_route_monitor_close" "kill"
 

@@ -127,6 +127,7 @@ log()  { echo -e "${CYAN}[$(date +%H:%M:%S)]${NC} $*"; }
 ok()   { echo -e "${GREEN}[$(date +%H:%M:%S)] ✅ $*${NC}"; }
 warn() { echo -e "${YELLOW}[$(date +%H:%M:%S)] ⚠️  $*${NC}"; }
 err()  { echo -e "${RED}[$(date +%H:%M:%S)] ❌ $*${NC}"; }
+banner() { echo -e "${GREEN}========================================${NC}"; echo -e "${GREEN}  $*${NC}"; echo -e "${GREEN}========================================${NC}"; }
 
 # ===== Argument parsing =====
 # Parse the --proxy-for-aws-vpn flag

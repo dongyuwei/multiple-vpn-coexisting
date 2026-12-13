@@ -1,11 +1,11 @@
 #!/bin/bash
 #
 # tests/test_endpoint_guard.sh — unit tests for the endpoint + brook-bypass route guard
-# in multiple-vpn-coexisting-brook.sh
+# in channels/brook.sh
 #
 # No root required, never touches the real routing table or system state:
-#   - the guard functions are lifted out of the main script by name (the script itself
-#     cannot be sourced: it parses arguments and requires root)
+#   - the channel module is sourced directly (it only defines variables and
+#     functions — that is its contract)
 #   - route / netstat / lsof / ifconfig / curl are replaced by shell functions that keep
 #     a routing table in a variable
 #   - all state files live in a mktemp temp directory, cleaned up automatically on exit
@@ -23,7 +23,9 @@ set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$REPO_DIR/multiple-vpn-coexisting-brook.sh"
+MODULE="$REPO_DIR/channels/brook.sh"
 [ -f "$SCRIPT" ] || { echo "Error: $SCRIPT not found"; exit 1; }
+[ -f "$MODULE" ] || { echo "Error: $MODULE not found"; exit 1; }
 
 # ===== Temporary environment =====
 
@@ -46,19 +48,16 @@ check() { # check <description> <bash expression>
 }
 survived() { echo "SURVIVED  $1" >> "$RESULTS"; }
 
-# ===== Load the guard functions =====
+# ===== Load the channel module =====
 
-GUARD_FUNCTIONS="_route_table_refresh _route_scan _known_endpoint_feed _known_touch pin_endpoint_route \
-repin_endpoint_routes _default_path _ifaddr4 _def1_active _bypass_key _bypass_has \
-_bypass_record brook_peer_ips _release_bypass_pins repin_bypass_routes \
-delete_bypass_routes discover_endpoint_ips coexisting_guard_hook"
-for f in $GUARD_FUNCTIONS; do
-  body=$(awk "/^${f}\(\)/,/^}\$/" "$SCRIPT")
-  case "$body" in
-    *"}") eval "$body" ;;
-    *) echo "Error: function $f not found (or not closed) in $SCRIPT — update GUARD_FUNCTIONS"; exit 1 ;;
-  esac
-done
+# The channel module is sourceable by design — it only defines variables and
+# functions (see its header). STATE_DIR must exist before sourcing; the
+# per-scenario init() re-points the state files afterwards
+CHANNEL=brook
+mkdir -p "$TMP_DIR/state-module"
+STATE_DIR="$TMP_DIR/state-module"
+# shellcheck source=channels/brook.sh
+source "$MODULE"
 
 # ===== Mocked system commands (a routing table held in a variable) =====
 # Layout mirrors `netstat -rn -f inet`: Destination Gateway Flags Netif
