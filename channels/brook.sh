@@ -561,7 +561,7 @@ channel_start_proxy() {
   # No ip_cidr list is written here: with `final: brook-proxy`, every packet that
   # enters utun101 is proxied and only this script's /32 host routes decide what
   # enters — so a second allowlist would be one more thing to keep in sync and could
-  # never change an outcome (see README-brook.md FAQ Q3). The config is the user's
+  # never change an outcome (see docs/README-brook.md FAQ Q3). The config is the user's
   # file and stays untouched; it is only checked once, before anything starts
   log "Step 2: Validating the sing-box config..."
   if ! "$SING_BOX" check -c "$CONFIG" 2>/dev/null; then

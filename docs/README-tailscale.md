@@ -1,12 +1,12 @@
 # AWS VPN Proxy & Multi-VPN Coexistence (Tailscale variant)
 Created by Kimi K3, refactored by DeepSeek V4 Pro.
 
-A dependency-free version of `multiple-vpn-coexisting-brook.sh` (the brook + sing-box
+A dependency-free version of the brook variant (the brook + sing-box
 scheme): uses **Tailscale subnet routes** to proxy the AWS Client VPN endpoint
 precisely, so the Mac no longer needs the sing-box binary or the brook client.
 
 > The problem background (GFW blocking / multi-VPN subnet conflicts), the two-layer
-> failure model (hosts vs route), and how protected routes and the GP DNS guard work are
+> failure model (resolver vs route), and how protected routes and the GP DNS guard work are
 > all identical to the brook variant — see [README-brook.md](README-brook.md); this
 > document does not repeat them.
 
@@ -109,7 +109,7 @@ declared and approved".
 
 | Step | What it does | Key point |
 |---|---|---|
-| 0 Cleanup | withdraw the /32s the server declared last time + generic cleanup (guards / hosts / protected routes) | a previous `kill -9` exit leaves SG still advertising old routes; only withdraws what's recorded in `$ADVERTISED_FILE` as "added by this script"; all other declarations (including the exit node's 0.0.0.0/0) are preserved |
+| 0 Cleanup | withdraw the /32s the server declared last time + generic cleanup (guards / resolver files / protected routes) | a previous `kill -9` exit leaves SG still advertising old routes; only withdraws what's recorded in `$ADVERTISED_FILE` as "added by this script"; all other declarations (including the exit node's 0.0.0.0/0) are preserved |
 | 1 Resolve | **one ssh** batch-resolves remotely | generates 10 random-prefix hostnames and carries them all to SG in one go; a remote loop `dig`s (dns.google DoH fallback without dig); stops early once 3 distinct IPs are collected |
 | 2 Declare | three-way merge updates advertise-routes | `(server's current − what this script added last time) + newly resolved`; existing order preserved, so nobody else's routes get removed by mistake |
 | 3 Take effect | wait for routes, **two-level verification** (up to 90 seconds) | control-plane view: `status --json`'s `PrimaryRoutes` covers all /32s (**stuck here means stuck on manual admin approval**); OS view: `route -n get` confirms the tailscale utun (the utun whose inet address falls in the CGNAT range 100.64.0.0/10 is the tailscale interface) |
@@ -141,7 +141,7 @@ internal-domain DNS guard are woken by routing-table changes and poll at most ev
 | Batch resolution over ssh | generates 10 random-prefix hostnames locally and carries them all to SG in **one ssh** for a remote dig loop (dns.google DoH fallback without dig); stops early once 3 IPs are collected |
 | UDP OpenVPN probe | crafts the `P_CONTROL_HARD_RESET_CLIENT_V2` first packet; a `HARD_RESET_SERVER` reply confirms UDP 443 is alive (an `nc -uz` empty-packet probe proves nothing; TCP probing is fallback only) |
 | Single-session operations | resolution / withdrawal are both **1 ssh login**: the remote `bash -s` reads prefs → computes the diff → writes back within one session |
-| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; GP internal domains resolved and written to /etc/hosts on the same events or every 30 seconds — only while GP is actually connected) |
+| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; while GP is connected the DNS guard drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops) |
 
 ## Usage
 
@@ -201,10 +201,10 @@ internal-domain DNS guard are woken by routing-table changes and poll at most ev
 
 ```bash
 # Office network (no need to proxy the AWS VPN; VPN coexistence management only)
-sudo bash ./multiple-vpn-coexisting-tailscale.sh
+sudo bash ./multiple-vpn-coexisting.sh --channel tailscale
 
 # Home network (needs to proxy the AWS VPN endpoint)
-sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn
+sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn
 ```
 
 > - `--proxy-for-aws-vpn` defaults to `false` (no proxy), suitable for direct connection
@@ -222,7 +222,7 @@ The script always runs VPN coexistence management (protected-route repair + GP D
 guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 
 **Proxy mode (steps 0–4)**:
-0. **Clean up the previous run's leftovers** (kill old guards + clean /etc/hosts + withdraw the server's old routes, idempotent)
+0. **Clean up the previous run's leftovers** (kill old guards + remove stale resolver files + withdraw the server's old routes, idempotent)
 1. **Batch-resolve endpoint IPs over ssh** (1 login, remote dig on SG)
 2. **Update SG advertise-routes** (read prefs → merge: keep existing − withdraw old + add new → write back)
 3. **Wait for routes to take effect** (`autoApprovers` approves instantly; otherwise prompts to approve in admin, waits up to 90 seconds)
@@ -231,10 +231,11 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 **VPN coexistence management (steps 5–7, always running)**:
 5. **Start the route guard daemon** (repairs DB route conflicts every 5 seconds)
 6. **Repair the DB routes once immediately**
-7. **Start the DNS guard daemon** (resolves internal domains via GP DNS and writes /etc/hosts every 30 seconds)
+7. **Start the DNS guard daemon** (while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops)
 
 `Ctrl+C` exit cleans up automatically: withdraws the server /32s (1 ssh; tailscaled
-removes the local routes automatically) + removes protected routes + cleans /etc/hosts.
+removes the local routes automatically) + removes protected routes + removes the GP
+resolver files.
 
 After startup, open the **AWS VPN Client** and connect.
 
@@ -273,10 +274,9 @@ tail -f /tmp/vpn-coexisting/tailscale/dns_guard.log     # DNS guard
 
 | File | Purpose |
 |---|---|
-| `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
+| `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by the entry script; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
-| `./multiple-vpn-coexisting-tailscale.sh` | thin wrapper: forwards to `multiple-vpn-coexisting.sh --channel tailscale` |
-| `./multiple-vpn-coexisting.sh` / `./channels/tailscale.sh` | the single entry point (one lifecycle + shared run lock + `--status` / `--stop`) and the tailscale channel module (ssh batch resolution + advertise-routes management + UDP probe behind the channel_* interface) |
+| `./multiple-vpn-coexisting.sh` / `./channels/tailscale.sh` | the single entry point (one lifecycle + shared run lock + `--status` / `--stop`; `--channel tailscale` selects this variant) and the tailscale channel module (ssh batch resolution + advertise-routes management + UDP probe behind the channel_* interface) |
 | `/tmp/vpn-coexisting/tailscale/` | this channel's runtime state directory (PID files, logs, resolved IPs, this run's advertised list; the run lock is shared, at `/tmp/vpn-coexisting/run.lock`) |
 
 > The `./sing-box` binary and `./sing-box-aws-vpn.json` config are no longer needed (used

@@ -13,8 +13,6 @@ set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SH="$REPO_DIR/vpn-coexisting-shared.sh"
-BROOK="$REPO_DIR/multiple-vpn-coexisting-brook.sh"
-TS="$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
 BROOK_CHANNEL="$REPO_DIR/channels/brook.sh"
 TS_CHANNEL="$REPO_DIR/channels/tailscale.sh"
 ENTRY="$REPO_DIR/multiple-vpn-coexisting.sh"
@@ -57,7 +55,7 @@ body_has() { # body_has <description> <file> <function name> <ERE>
   fi
 }
 
-for f in "$SH" "$ENTRY" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"; do
+for f in "$SH" "$ENTRY" "$BROOK_CHANNEL" "$TS_CHANNEL"; do
   [ -f "$f" ] || { echo "Error: $f not found"; exit 1; }
 done
 
@@ -66,7 +64,7 @@ echo "== A foreground sleep would defer the INT/TERM/EXIT traps =="
 # the main script would sit there without cleaning anything up. The idle wait
 # must be `sleep <n> & wait`, which a signal interrupts at once (measured on
 # the bash 3.2 of macOS)
-absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' \"$SH\" \"$ENTRY\" \"$BROOK\" \"$TS\" \"$BROOK_CHANNEL\" \"$TS_CHANNEL\"
+absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$ENTRY" "$BROOK_CHANNEL" "$TS_CHANNEL"
 present "the brook channel idles with a background sleep and wait"     'sleep 86400 & wait' "$BROOK_CHANNEL"
 present "the tailscale channel idles with a background sleep and wait" 'sleep 86400 & wait' "$TS_CHANNEL"
 
@@ -83,14 +81,18 @@ echo "== Every exec with a redirection only must not carry a permanent one =="
 # `exec fd<x 2>/dev/null` makes the stderr redirect PERMANENT for the shell,
 # silencing every later error message. The close wraps it in a group instead
 body_has "the monitor's descriptor is closed inside a group" "$SH" "_route_monitor_close" '\{ exec [0-9]+<&-; \}'
-absent "no bare \`exec fd<... 2>...\` anywhere"                      'exec +[0-9]+[<>][^ ]* +2>' "$SH" "$BROOK" "$TS"
+absent "no bare \`exec fd<... 2>...\` anywhere"                      'exec +[0-9]+[<>][^ ]* +2>' "$SH"
 
 echo ""
-echo "== The single entry, and the wrappers that forward to it =="
+echo "== The single entry, and what must stay gone =="
 present "the shared check exists"                          'refuse_if_sibling_running\(\) \{' "$SH"
 present "the entry refuses live legacy-checkout runs"  'refuse_if_sibling_running' "$ENTRY"
-present "the brook wrapper forwards with --channel brook"      'exec bash ./multiple-vpn-coexisting.sh --channel brook "\$@"' "$BROOK"
-present "the tailscale wrapper forwards with --channel tailscale" 'exec bash ./multiple-vpn-coexisting.sh --channel tailscale "\$@"' "$TS"
+absent "no hosts-writing DNS guard remains (resolver is the only mode)" \
+  'update_hosts|GP_DNS_GUARD_MODE|HOSTS_MARKER|clean_hosts' "$SH"
+body_has "cleanup judges a delete by route's output, not its exit code" \
+  "$SH" "delete_protected_routes" '"\$out" = "delete host \$ip"'
+body_has "cleanup reads only the pin record, never the DNS" \
+  "$SH" "delete_protected_routes" 'protected_routes.pinned'
 
 echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"

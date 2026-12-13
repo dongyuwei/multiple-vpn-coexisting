@@ -34,13 +34,11 @@ GP_INTERNAL_DOMAINS=(
 )
 
 # ===== How the DNS guard makes these domains resolvable =====
-# "hosts" (default): resolve via GP's DNS and write the answers into /etc/hosts
-#   (inside a marker block; refreshed on every change, removed when GP disconnects)
-# "resolver": drop per-domain files into /etc/resolver naming GP's DNS servers, so
-#   the system resolver asks GP directly — every name under the domain works, TTLs
-#   are honoured, nothing needs refreshing. Younger mechanism: try it once with a
-#   real GP connection before relying on it.
-#GP_DNS_GUARD_MODE="resolver"
+# One file per domain is dropped into /etc/resolver naming GP's DNS servers, so the
+# system resolver asks GP directly: every name under the domain works, TTLs are
+# honoured, nothing needs refreshing. (This is the only mechanism — the earlier
+# /etc/hosts mechanism and its GP_DNS_GUARD_MODE switch are gone. A leftover
+# GP_DNS_GUARD_MODE line in an existing config.sh is simply ignored.)
 
 # ===== GP interface IP subnet fingerprint (fallback probe in detect_gp_if) =====
 # An ERE regex for the IP prefix GP assigns to this machine (e.g. GP-assigned IPs start
@@ -48,12 +46,12 @@ GP_INTERNAL_DOMAINS=(
 # route probing
 GP_IF_IP_PATTERN='^172\.16\.'
 
-# ===== AWS Client VPN endpoint (shared by the brook / tailscale main scripts) =====
+# ===== AWS Client VPN endpoint (shared by the brook / tailscale channels) =====
 # Domain used for dynamic resolution; can also be overridden via the environment:
-#   VPN_BASE=xxx sudo -E bash ./multiple-vpn-coexisting-*.sh
+#   VPN_BASE=xxx sudo -E bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn
 VPN_BASE="cvpn-endpoint-xxxxxxxxxxxx.prod.clientvpn.ap-southeast-1.amazonaws.com"
 
-# ===== ssh target of the remote helper node (used by the tailscale main script) =====
+# ===== ssh target of the remote helper node (used by the tailscale channel) =====
 # An alias from ~/.ssh/config, or user@100.x.x.x; can also be overridden via the environment:
-#   SG_SSH=root@100.x.x.x sudo -E bash ./multiple-vpn-coexisting-tailscale.sh
+#   SG_SSH=root@100.x.x.x sudo -E bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn
 SG_SSH="root@100.x.x.x"

@@ -137,10 +137,10 @@ is actually responsible for, see FAQ Q3.)
 
 ```bash
 # Office network (no need to proxy the AWS VPN; VPN coexistence management only)
-sudo bash ./multiple-vpn-coexisting-brook.sh
+sudo bash ./multiple-vpn-coexisting.sh --channel brook
 
 # Home network (needs to proxy the AWS VPN endpoint)
-sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn
+sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn
 ```
 
 > - `--proxy-for-aws-vpn` defaults to `false` (no proxy), suitable for direct connection
@@ -153,7 +153,7 @@ sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn
 
 **Recommended connection order** (avoids route conflicts):
 1. Connect GlobalProtect first (if any)
-2. Then run `multiple-vpn-coexisting-brook.sh`
+2. Then run `sudo bash ./multiple-vpn-coexisting.sh --channel brook`
 3. Finally connect the AWS VPN Client + Tencent Cloud OpenVPN
 
 > Even if the order gets mixed up, the route guard repairs the conflicts automatically.
@@ -164,7 +164,7 @@ The script always runs VPN coexistence management (protected-route repair + GP D
 guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 
 **Proxy mode (steps 0–5)**:
-0. **Clean up the previous run's leftovers** (kill the old sing-box + remove old routes + clean /etc/hosts, idempotent)
+0. **Clean up the previous run's leftovers** (kill the old sing-box + remove old routes, idempotent)
 1. **Resolve the current AWS endpoint IPs** (remotely via brook socks5h to avoid GFW pollution; collects ≥3 unique IPs)
 2. **Validate the sing-box config as it is** (`sing-box check`; the file is never rewritten — with `final: brook-proxy` the routing table is the single source of truth, see FAQ Q3)
 3. **Start the sing-box TUN** (utun101, auto_route=false)
@@ -174,9 +174,9 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 **VPN coexistence management (steps 6–8, always running)**:
 6. **Start the route guard daemon** (woken by routing-table changes, polling at most 30 s apart; repairs DB route conflicts, probing target interfaces live each round)
 7. **Repair the DB routes once immediately** (if the AWS VPN isn't connected yet, the guard repairs them automatically once it is)
-8. **Start the DNS guard daemon** (woken by routing-table changes and otherwise every 30 seconds, resolves customer internal domains via GP DNS and updates /etc/hosts)
+8. **Start the DNS guard daemon** (woken by routing-table changes and otherwise every 30 seconds; while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops)
 
-After startup, press `Ctrl+C` to exit; **routes + /etc/hosts are cleaned up and sing-box
+After startup, press `Ctrl+C` to exit; **routes + the GP resolver files are cleaned up and sing-box
 stopped automatically** (a `trap` catches INT/TERM/EXIT, covering every exit path).
 
 ### Connecting the VPN
@@ -184,11 +184,12 @@ stopped automatically** (a `trap` catches INT/TERM/EXIT, covering every exit pat
 Once the script is running, just open the **AWS VPN Client** and connect. Once
 connected, dbeaver can reach RDS.
 
-## The two-layer failure model: hosts vs route
+## The two-layer failure model: resolver vs route
 
-The script uses two mechanisms that look redundant — updating `/etc/hosts` and updating
-the routing table with `route`. They operate at **two different stages of a packet's
-journey**; a failure at either stage breaks connectivity, and for different reasons.
+The script uses two mechanisms that look redundant — dropping `/etc/resolver` files and
+updating the routing table with `route`. They operate at **two different stages of a
+packet's journey**; a failure at either stage breaks connectivity, and for different
+reasons.
 
 ### Every packet passes two gates
 
@@ -196,8 +197,8 @@ journey**; a failure at either stage breaks connectivity, and for different reas
 An application wants to reach a GP intranet web domain (e.g. intranet.example.corp)
         │
         ▼
-[Gate 1: resolution] domain → IP     ← /etc/hosts acts here
-        │  (a DNS query, or a lookup in /etc/hosts)
+[Gate 1: resolution] domain → IP     ← the /etc/resolver files act here
+        │  (the system resolver asks the DNS server the domain's resolver file names)
         ▼
    Got an IP, say 10.x.x.x
         │
@@ -213,24 +214,25 @@ domain map to", gate 2 only answers "which interface does this IP's packet leave
 
 ### What each mechanism fundamentally does
 
-| | Updating `/etc/hosts` | Updating the routing table `route` |
+| | `/etc/resolver` files | Updating the routing table `route` |
 |---|---|---|
 | **Layer** | DNS resolution (name→IP) | network layer (IP→interface) |
 | **Problem solved** | "which IP does this domain actually map to?" | "which VPN does this IP's packet take?" |
 | **Needed when** | the system's default DNS **cannot resolve** the domain | the domain resolves, but the resulting IP **gets hijacked by another VPN** |
 | **Used in this script for** | `GP_INTERNAL_DOMAINS` (GP intranet sites) | `PINNED_PROTECTED_ROUTES` (RDS / Tencent Cloud DB) |
-| **How it works** | resolve via GP's DNS and pin the result, **bypassing the system DNS** | add a `/32` host route so longest-prefix match **overrides** the subnet route |
+| **How it works** | a per-domain file names GP's DNS servers, so the system resolver asks GP directly — **no pinning of answers**, TTLs are honoured | add a `/32` host route so longest-prefix match **overrides** the subnet route |
 
 ### The two real scenarios in this script
 
-**Scenario A: a GP intranet web domain (`GP_INTERNAL_DOMAINS`) → only hosts needed**
+**Scenario A: a GP intranet web domain (`GP_INTERNAL_DOMAINS`) → only the resolver file needed**
 
 - The domain lives in GP's private network and **only exists in GP's DNS** (the
   `GP_DNS_SERVERS` in config.sh).
 - The system's default DNS doesn't know it at all → gate 1 fails outright; without an IP,
   routing never even comes into play.
-- So the script resolves it with `dig @GP-DNS domain` and writes the result into
-  `/etc/hosts` (`/etc/hosts` takes precedence over DNS queries).
+- So the script drops `/etc/resolver/<domain>` files naming GP's DNS servers
+  (`man 5 resolver`): the system resolver sends every query under the domain to GP
+  directly.
 - Once we have the IP, it's inside GP's subnet and **GP routes it by itself** — gate 2
   needs no help.
 
@@ -251,8 +253,8 @@ Two failure points combine into four situations:
 |---|---|---|---|
 | ✅ works | ✅ works | nothing | ordinary public websites |
 | ✅ works | ❌ conflict | `route` only | RDS / Tencent Cloud DB (`PINNED_PROTECTED_ROUTES` in the script) |
-| ❌ can't resolve | ✅ works | `hosts` only | GP intranet sites (`GP_INTERNAL_DOMAINS` in the script) |
-| ❌ can't resolve | ❌ conflict | **both `hosts` and `route`** | an intranet DB that "only GP DNS can resolve, and whose IP sits in a conflicted subnet" |
+| ❌ can't resolve | ✅ works | resolver file only | GP intranet sites (`GP_INTERNAL_DOMAINS` in the script) |
+| ❌ can't resolve | ❌ conflict | **both the resolver file and `route`** | an intranet DB that "only GP DNS can resolve, and whose IP sits in a conflicted subnet" |
 
 The script currently keeps the two target types configured separately, which covers
 situations 2 and 3 exactly. If a target lands in situation 4, configure both: add it to
@@ -261,11 +263,11 @@ situations 2 and 3 exactly. If a target lands in situation 4, configure both: ad
 
 ### One commonly confused point
 
-An `/etc/hosts` entry is `IP domain`, which looks like it "specifies an IP" — but it
-**does not specify an interface**. It only answers "which IP does this domain map to".
-Once the IP is known, the system still consults the routing table to pick an interface.
-So hosts can never replace route, and vice versa: the route table works on IPs and
-doesn't care which domain an IP came from, so it can't replace hosts either.
+A resolver file names the **DNS server to ask**, not the answer itself — it only answers
+"who can resolve this domain". Once the IP is known, the system still consults the
+routing table to pick an interface. So resolver files can never replace routes, and
+vice versa: the route table works on IPs and doesn't care which domain an IP came from,
+so it can't replace the resolver files either.
 
 ---
 
@@ -319,8 +321,8 @@ With NetBird installed (`netbird` CLI + daemon), the script automatically enable
   (`$STATE_DIR/netbird_scope.txt`, 60-second TTL) and then adds the /32 host routes as
   usual. When NetBird disconnects, the next round falls back to the original interface
   automatically, and switches back when it reconnects.
-- **DNS guard**: when a domain is covered by netbird, no static `/etc/hosts` entry is
-  written anymore (that would bypass netbird DNS and pin drifting Pod IPs); netbird
+- **DNS guard**: when a domain is covered by netbird, no resolver file is
+  dropped for it (that would bypass netbird DNS and pin drifting Pod IPs); netbird
   handles resolution dynamically.
 - **Don't want an entry to go via NetBird?** Judging is currently global and automatic;
   to exempt individual entries, exclude them from netbird's routes in the netbird admin
@@ -355,8 +357,8 @@ script resolves it automatically and follows along when an RDS failover changes 
 ## Configuring the GP internal-domain DNS guard (important)
 
 Customer GP intranet sites can only be resolved by GP's DNS; the system's default DNS
-can't. The script resolves these domains periodically via GP's DNS and updates
-`/etc/hosts` automatically.
+can't. The script drops one file per domain into `/etc/resolver` naming GP's DNS
+servers, so the system resolver asks GP directly.
 
 The config block in `config.sh` (real values are gitignored along with the file; the GP
 interface is auto-detected, so no `GP_IF` needs configuring):
@@ -386,35 +388,19 @@ GP_INTERNAL_DOMAINS=(
 
 **The domains are only touched while GP is actually connected** — a GlobalProtect app
 merely sitting in the background does not count, and neither does another VPN that
-happens to route to GP's DNS servers. With GP down nothing is resolved and nothing is
+happens to route to GP's DNS servers. With GP down nothing is written and nothing is
 queried; the daemon just re-checks the interface.
 
-- Once GP is connected, all internal domains are resolved via GP's DNS and written to
-  `/etc/hosts` (inside a marker block)
-- The guard daemon re-resolves every 30 seconds and updates `/etc/hosts` (IP changes are followed)
-- When GP disconnects, the marker block is removed again: stale entries would keep
-  overriding the system resolver (and NetBird's DNS) for domains this script no longer
-  answers for. It comes back once GP reconnects
-- On exit, the marker block is removed from `/etc/hosts` automatically
+- Once GP is connected, the guard drops one `/etc/resolver/<domain>` file per internal
+  domain, each naming GP's DNS servers (first line: the managed marker)
+- Every host under the domain works — not only the ones listed; TTLs are honoured, and
+  the script itself makes no DNS queries at all: the system resolver does the asking
+- When GP disconnects, the files are removed again: stale files would keep steering
+  their domains' queries at GP's DNS (overriding the system resolver and NetBird's DNS)
+  for domains this script no longer answers for. They come back once GP reconnects
+- On exit, the managed files are removed automatically
 - If a domain falls within netbird's route scope (NetBird connected), netbird DNS
-  resolves it dynamically and the `/etc/hosts` write is **skipped**
-- Marker block format: `# --- aws-vpn-proxy hosts begin/end ---`, for easy identification and cleanup
-
-### Resolver mode (`GP_DNS_GUARD_MODE=resolver`)
-
-Instead of writing resolved addresses into `/etc/hosts`, the guard can drop a
-per-domain file into `/etc/resolver` (e.g. `/etc/resolver/example.corp`) naming GP's
-DNS servers. The system resolver then sends every query under that domain to GP
-directly (`man 5 resolver`):
-
-- every host under the domain works, not only the ones listed in `GP_INTERNAL_DOMAINS`
-- TTLs are honoured and there is nothing to refresh: the guard only creates the files
-  when GP connects and removes them when GP drops (and on exit)
-- the script itself makes no DNS queries in this mode — the resolver does the asking
-
-This path is younger than the hosts mechanism: try it once with a real GP connection
-before relying on it. The netbird rule carries over unchanged — a domain within
-netbird's route scope gets no file, so netbird DNS keeps answering it.
+  resolves it dynamically and the resolver file is **not** dropped
 
 ## File inventory
 
@@ -422,15 +408,14 @@ netbird's route scope gets no file, so netbird DNS keeps answering it.
 |---|---|
 | `./sing-box` | the sing-box binary (1.13.14, darwin-arm64). **Not committed to the repo**; download on first use per "Prerequisites" |
 | `./sing-box-aws-vpn.json` | sing-box config, **committed** and used as it is (only validated at startup, never rewritten; no `ip_cidr` allowlist — with `final: brook-proxy` one would be inert anyway) |
-| `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by both main scripts; sources `config.sh` from the same directory automatically |
+| `./vpn-coexisting-shared.sh` | **shared function library** (interface detection / protected-route repair / GP DNS guard / run lock), sourced by the entry script; sources `config.sh` from the same directory automatically |
 | `./config.sh` | **user network configuration** (protected routes / GP DNS / internal domains / GP fingerprint / VPN_BASE / SG_SSH). **Gitignored, never committed**; copy from `config.sh.example` and fill in |
 | `./tests/test_netbird.sh` | unit tests for the library's NetBird-first routing (mock netbird CLI; no root, no system changes), run with `bash tests/test_netbird.sh` |
 | `./tests/test_endpoint_guard.sh` | unit tests for the endpoint + brook-bypass route guard of this script (mocked `route`/`netstat`/`lsof`/`curl`, every scenario under `set -euo pipefail` like the real guard subshell; no root, no system changes), run with `bash tests/test_endpoint_guard.sh` |
-| `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp hosts file; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
+| `./tests/test_dns_guard.sh` | unit tests for the library's GP interface detection and its DNS guard (mocked `route`/`ifconfig`/`pgrep`/`lsof`/`dig` and a temp resolver dir; no root, no system changes), run with `bash tests/test_dns_guard.sh` |
 | `./tests/test_route_guard.sh` | unit tests for one round of the library's route guard: where every protected route goes, and what a round is allowed to cost (every command mocked or counted, each round under `set -euo pipefail` like the real guard; no root, no system changes), run with `bash tests/test_route_guard.sh` |
 | `./tests/test_route_events.sh` | unit tests for how the guards wait on routing-table changes (`wait_route_event`: a mock monitor plus one scenario against the real `route monitor` — an unprivileged lookup miss reports on the routing socket; no root, no system changes), run with `bash tests/test_route_events.sh` |
-| `./multiple-vpn-coexisting-brook.sh` | thin wrapper: forwards to `multiple-vpn-coexisting.sh --channel brook` (same invocations as always) |
-| `./multiple-vpn-coexisting.sh` | the single entry point: one lifecycle — arguments, root check, shared run lock, traps, step 0, guards, status display, `--status` / `--stop` |
+| `./multiple-vpn-coexisting.sh` | the single entry point: one lifecycle — arguments, root check, shared run lock, traps, step 0, guards, status display, `--status` / `--stop`; `--channel brook` selects this variant |
 | `./channels/brook.sh` | the brook channel module (sourceable): endpoint/bypass guards, endpoint discovery, the proxy steps behind the channel_* interface |
 | `/tmp/vpn-coexisting/brook/` | this channel's runtime state directory (PID files, logs, resolved IPs; the run lock is shared, at `/tmp/vpn-coexisting/run.lock`) |
 
@@ -501,17 +486,8 @@ tail -f /tmp/vpn-coexisting/brook/singbox.log
 # Route guard log (whether conflicts are being repaired)
 tail -f /tmp/vpn-coexisting/brook/route_guard.log
 
-# DNS guard log (whether /etc/hosts is being updated)
+# DNS guard log (whether the GP resolver files are being created/removed)
 tail -f /tmp/vpn-coexisting/brook/dns_guard.log
-```
-
-### Manually cleaning /etc/hosts leftovers
-
-If the script exits abnormally (e.g. `kill -9`), `/etc/hosts` may keep dynamic entries.
-Clean manually:
-
-```bash
-sudo sed -i '' '/# --- aws-vpn-proxy hosts begin ---/,/# --- aws-vpn-proxy hosts end ---/d' /etc/hosts
 ```
 
 ## FAQ

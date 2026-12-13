@@ -23,10 +23,9 @@ This project runs two background guards that keep every VPN on its own lane:
   route onto the correct VPN interface. Interfaces are probed live (never hardcoded
   utun numbers), and NetBird-covered entries are handed to NetBird automatically.
 - **DNS guard** — woken by the same routing-table changes and otherwise every 30
-  seconds, resolves GP-internal domains via GP's DNS servers and writes them into
-  `/etc/hosts` (inside a marker block that is cleaned up on exit).
-  Only while GP is actually connected: with GP down nothing is queried, and entries
-  written earlier are removed again.
+  seconds; while GP is connected it drops one `/etc/resolver` file per GP internal
+  domain naming GP's DNS servers, so the system resolver asks GP directly (removed
+  automatically once GP drops).
 
 ### 2. AWS VPN SSO login from China (GFW)
 
@@ -45,7 +44,7 @@ outside the tunnel stays direct, with zero interference:
 The key insight (tunnel-in-tunnel): those endpoint packets *are* the OpenVPN
 encapsulation that carries the whole AWS VPN tunnel — so RDS and intranet traffic does
 transit the VPS, but only as encrypted tunnel payload the proxy relays blindly, never
-as standalone traffic it can see or steer. See [README-brook.md](README-brook.md) for
+as standalone traffic it can see or steer. See [docs/README-brook.md](docs/README-brook.md) for
 the full walkthrough.
 
 ## Quick start
@@ -56,15 +55,15 @@ the full walkthrough.
 cp config.sh.example config.sh                          # your networks — edit this one
 
 # 2. Office network — VPN coexistence management only
-sudo bash ./multiple-vpn-coexisting-brook.sh          # no flag: needs neither sing-box nor brook
+sudo bash ./multiple-vpn-coexisting.sh --channel brook   # no flag: needs neither sing-box nor brook
 
 # 3. Home network / from China — proxy the endpoint + coexistence management
-sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn      # needs ./sing-box + brook on 1080
+sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn       # needs ./sing-box + brook on 1080
 # or
-sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # needs tailscale + passwordless ssh to the SG node
+sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn   # needs tailscale + passwordless ssh to the SG node
 ```
 
-Press `Ctrl+C` to exit — routes, `/etc/hosts` entries, and server-side advertised
+Press `Ctrl+C` to exit — routes, GP resolver files, and server-side advertised
 routes are cleaned up automatically. Then just connect your VPN clients; the AWS VPN
 Client's SSO login now goes through.
 
@@ -76,8 +75,6 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 | File | Purpose |
 |---|---|
 | `multiple-vpn-coexisting.sh` | the single entry point: one lifecycle (lock, traps, step 0, guards, status, `--status` / `--stop`) + `--channel brook\|tailscale` |
-| `multiple-vpn-coexisting-brook.sh` | thin wrapper: forwards to the entry with the brook channel preselected |
-| `multiple-vpn-coexisting-tailscale.sh` | thin wrapper: forwards to the entry with the tailscale channel preselected |
 | `channels/brook.sh` | brook channel module: sing-box + brook endpoint/bypass guards, endpoint discovery |
 | `channels/tailscale.sh` | tailscale channel module: SG-node ssh, advertise-routes, UDP handshake probe |
 | `vpn-coexisting-shared.sh` | shared library: interface detection, protected-route repair, GP DNS guard, routing-table event wait, run lock |
@@ -90,11 +87,13 @@ Cloud OpenVPN. Even out of order, the guards repair conflicts automatically.
 
 ## Documentation
 
+All deeper documentation lives in [docs/](docs/):
+
 | Document | Contents |
 |---|---|
-| [README-brook.md](README-brook.md) | brook variant in depth: architecture, the tunnel-in-tunnel model, DB-route & GP-DNS configuration, FAQ |
-| [README-tailscale.md](README-tailscale.md) | Tailscale variant: subnet-routes declaration chain, comparison with the brook variant, prerequisites |
-| [network-troubleshooting-guide.md](network-troubleshooting-guide.md) | general layered troubleshooting methodology (DNS → route → TCP → application) distilled from real incidents |
+| [docs/README-brook.md](docs/README-brook.md) | brook variant in depth: architecture, the tunnel-in-tunnel model, DB-route & GP-DNS configuration, FAQ |
+| [docs/README-tailscale.md](docs/README-tailscale.md) | Tailscale variant: subnet-routes declaration chain, comparison with the brook variant, prerequisites |
+| [docs/network-troubleshooting-guide.md](docs/network-troubleshooting-guide.md) | general layered troubleshooting methodology (DNS → route → TCP → application) distilled from real incidents |
 
 ---
 
@@ -119,9 +118,9 @@ AWS Client VPN、GlobalProtect（GP）、腾讯云 OpenVPN、NetBird 同时连�
 - **路由守护** —— 路由表一变就被唤醒（`route -n monitor`；无变化时最多每 30 秒
   兜底轮询一次），把每个受保护的 DB endpoint 用 `/32` host 路由钉回正确的 VPN 接口。
   接口每次实时探测（绝不硬编码 utun 编号），被 NetBird 覆盖的条目自动交给 NetBird。
-- **DNS 守护** —— 被同样的路由表变化唤醒，否则每 30 秒一次，用 GP 的 DNS 解析 GP
-  内部域名并写入 `/etc/hosts`（带标记块，退出时自动清理）。只在 GP 真正连接时工作：
-  GP 没连就什么都不查，之前写入的条目也会被移除。
+- **DNS 守护** —— 被同样的路由表变化唤醒，否则每 30 秒一次；GP 连接期间在
+  `/etc/resolver` 下为每个 GP 内部域名放一个指向 GP DNS 的文件，系统解析器因此直接
+  问 GP（GP 断开后自动移除）。
 
 ### 2. 中国大陆的 AWS VPN SSO 登录问题（GFW）
 
@@ -138,7 +137,7 @@ OpenVPN 外层包）送进一条外层通道；隧道之外的一切照常直连
 核心洞察（隧道套娃）：这些 endpoint 包正是承载整条 AWS VPN 隧道的 OpenVPN 封装——
 所以 RDS / 内网流量确实也会经过 VPS，但只是作为代理盲目转发的加密隧道载荷，代理
 既看不到、也不会把它当独立流量处理。完整原理见
-[README-brook.md](README-brook.md)。
+[docs/README-brook.md](docs/README-brook.md)。
 
 ## 快速上手
 
@@ -148,15 +147,15 @@ OpenVPN 外层包）送进一条外层通道；隧道之外的一切照常直连
 cp config.sh.example config.sh                          # 你的网络信息——编辑这个
 
 # 2. 公司网络 —— 只做 VPN 共存管理
-sudo bash ./multiple-vpn-coexisting-brook.sh          # 不带参数：既不需要 sing-box 也不需要 brook
+sudo bash ./multiple-vpn-coexisting.sh --channel brook   # 不带 flag：既不需要 sing-box 也不需要 brook
 
 # 3. 家庭网络 / 中国大陆 —— 代理 endpoint + 共存管理
-sudo bash ./multiple-vpn-coexisting-brook.sh --proxy-for-aws-vpn      # 需要 ./sing-box + brook(1080)
+sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn       # 需要 ./sing-box + brook(1080)
 # 或
-sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 tailscale + 可免密 ssh 到 SG 节点
+sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn   # 需要 tailscale + 可免密 ssh 到 SG 节点
 ```
 
-按 `Ctrl+C` 退出——路由、`/etc/hosts` 条目、服务器端的 advertised 路由都会自动清理。
+按 `Ctrl+C` 退出——路由、GP resolver 文件、服务器端的 advertised 路由都会自动清理。
 然后正常连接各 VPN 客户端即可，AWS VPN Client 的 SSO 登录这次能通了。
 
 **推荐连接顺序**：GP（如有）→ 本脚本 → AWS VPN Client + 腾讯云 OpenVPN。顺序乱了，
@@ -167,8 +166,6 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 | 文件 | 作用 |
 |---|---|
 | `multiple-vpn-coexisting.sh` | 单一入口：一套生命周期（锁、trap、step 0、守护、状态、`--status` / `--stop`）+ `--channel brook\|tailscale` |
-| `multiple-vpn-coexisting-brook.sh` | 薄包装：转发到入口，预选 brook 通道 |
-| `multiple-vpn-coexisting-tailscale.sh` | 薄包装：转发到入口，预选 tailscale 通道 |
 | `channels/brook.sh` | brook 通道模块：sing-box + brook 的 endpoint/旁路守护与 IP 发现 |
 | `channels/tailscale.sh` | tailscale 通道模块：SG 节点 ssh、advertise-routes、UDP 握手探测 |
 | `vpn-coexisting-shared.sh` | 共享函数库：接口探测、保护路由修复、GP DNS 守护、路由表事件等待、运行锁 |
@@ -181,8 +178,10 @@ sudo bash ./multiple-vpn-coexisting-tailscale.sh --proxy-for-aws-vpn  # 需要 t
 
 ## 文档
 
+深入文档都在 [docs/](docs/) 目录：
+
 | 文档 | 内容 |
 |---|---|
-| [README-brook.md](README-brook.md) | brook 方案详解：架构、隧道套娃模型、DB 路由与 GP DNS 配置、FAQ |
-| [README-tailscale.md](README-tailscale.md) | Tailscale 方案：subnet routes 声明链、与 brook 方案的对比、前置条件 |
-| [network-troubleshooting-guide.md](network-troubleshooting-guide.md) | 从真实案例提炼的分层排查方法论（DNS → 路由 → TCP → 应用层） |
+| [docs/README-brook.md](docs/README-brook.md) | brook 方案详解：架构、隧道套娃模型、DB 路由与 GP DNS 配置、FAQ |
+| [docs/README-tailscale.md](docs/README-tailscale.md) | Tailscale 方案：subnet routes 声明链、与 brook 方案的对比、前置条件 |
+| [docs/network-troubleshooting-guide.md](docs/network-troubleshooting-guide.md) | 从真实案例提炼的分层排查方法论（DNS → 路由 → TCP → 应用层） |

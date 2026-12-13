@@ -3,11 +3,11 @@
 # tests/test_dns_guard.sh — unit tests for the GP interface detection and the GP
 # internal-domain DNS guard in vpn-coexisting-shared.sh
 #
-# No root required, never touches the real routing table, /etc/hosts or system state:
+# No root required, never touches the real routing table or system state:
 #   - route / ifconfig / pgrep / lsof / dig / dscacheutil / killall are replaced by
 #     shell functions driven by a few variables (interface table, routed interface,
 #     running VPN client processes); their output follows the real commands' format
-#   - HOSTS_FILE, STATE_DIR and COEXISTING_CONFIG all point to temp files
+#   - RESOLVER_DIR, STATE_DIR and COEXISTING_CONFIG all point to temp files
 # Run with: bash tests/test_dns_guard.sh
 #
 # When invoked via `sh`, re-exec into bash (process substitution etc.)
@@ -67,8 +67,6 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin"   # hide a netbird CLI that may be installed
 STATE_DIR="$TMP_DIR/state"
 mkdir -p "$STATE_DIR"
-HOSTS_FILE="$TMP_DIR/hosts"
-export HOSTS_FILE
 
 TEST_CONFIG="$TMP_DIR/config.sh"
 cat > "$TEST_CONFIG" <<'EOF'
@@ -186,7 +184,7 @@ t 0 "shared library bash -n" bash -n "$LIB"
 
 # shellcheck source=/dev/null
 source "$LIB"
-echo "Loaded OK (HOSTS_FILE=$HOSTS_FILE)"
+echo "Loaded OK (RESOLVER_DIR=$RESOLVER_DIR)"
 
 # The real machine may hold VPN client logs; the tests must not depend on them
 _vpn_if_by_log() { return 0; }
@@ -208,19 +206,14 @@ gp_probe() { # gp_probe <ifaces> <routed if> [aws unit] [tencent unit] → detec
   )
 }
 
-hosts_round() { # hosts_round <ifaces> <routed if> [aws unit] → "rc=<n>" of one update_hosts call
+resolver_round() { # resolver_round <ifaces> <routed if> [aws unit] → "rc=<n>" of one update_resolver_files call
   (
     IFACES="$1"; ROUTE_IF="$2"
     set_vpn_clients "${3:-}"
     local rc=0
-    update_hosts >/dev/null 2>&1 || rc=$?
+    update_resolver_files >/dev/null 2>&1 || rc=$?
     echo "rc=$rc"
   )
-}
-
-block_entries() { # the marker block's own lines, ";"-joined
-  sed -n "/${HOSTS_MARKER_BEGIN}/,/${HOSTS_MARKER_END}/p" "$HOSTS_FILE" \
-    | grep -v -x -F -e "$HOSTS_MARKER_BEGIN" -e "$HOSTS_MARKER_END" | tr '\n' ';'
 }
 
 old_fallback() { # the fingerprint scan as it was before (kept here as the reference): one
@@ -336,87 +329,13 @@ t 0 "GP up + AWS up: a gp-role entry goes to GP's own utun"                  gp_
 # ===== DNS guard: GP_INTERNAL_DOMAINS are only touched while GP is connected =====
 
 echo ""
-echo "== DNS guard: GP_INTERNAL_DOMAINS are only touched while GP is connected =="
-printf '127.0.0.1\tlocalhost\n255.255.255.255\tbroadcasthost\n::1             localhost\n' > "$HOSTS_FILE"
-cp "$HOSTS_FILE" "$TMP_DIR/hosts.orig"
-: > "$DIG_CALLS"
-t 0 "GP not connected, nothing to clean: no lookup, hosts untouched, rc=1" \
-  holds '[ "$(hosts_round "" en0)" = rc=1 ] && [ ! -s "$DIG_CALLS" ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.orig"'
-
-printf '%s\n10.212.9.9\tportal.example.corp\n%s\n' "$HOSTS_MARKER_BEGIN" "$HOSTS_MARKER_END" >> "$HOSTS_FILE"
-t 0 "GP not connected, entries left over from an earlier GP session: removed, rc=2, the rest of the file intact" \
-  holds '[ "$(hosts_round "" en0)" = rc=2 ] && [ ! -s "$DIG_CALLS" ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.orig"'
-
-DIG_ANSWERS="192.0.2.53 portal.example.corp 10.212.50.1
-192.0.2.53 wiki.example.corp 10.212.50.2"
-t 0 "GP connected: resolves via GP's DNS servers, rc=0" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(sed -n 1p "$DIG_CALLS")" = "192.0.2.53 portal.example.corp" ]'
-t 0 "...and writes exactly the resolvable domains into the marker block" \
-  holds '[ "$(block_entries)" = "$(printf "10.212.50.1\tportal.example.corp;10.212.50.2\twiki.example.corp;")" ] && ! grep -q offline "$HOSTS_FILE"'
-
-cp "$HOSTS_FILE" "$TMP_DIR/hosts.saved"
-t 0 "same answers on the next round: nothing rewritten, rc=1" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=1 ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.saved"'
-
-DIG_ANSWERS="192.0.2.53 portal.example.corp 10.212.50.1
-192.0.2.53 wiki.example.corp 10.212.50.9"
-t 0 "an IP change is followed: rewritten, rc=0" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=0 ] && grep -q "^10[.]212[.]50[.]9[[:space:]]wiki[.]example[.]corp$" "$HOSTS_FILE"'
-
-t 0 "GP disconnects: the block is removed again, rc=2" \
-  holds '[ "$(hosts_round "" en0)" = rc=2 ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.orig"'
-
-: > "$DIG_CALLS"
-DIG_ANSWERS=""
-t 0 "GP connected but no domain resolves: nothing written, rc=1" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=1 ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.orig" && [ "$(grep -c . "$DIG_CALLS")" -gt 0 ]'
-
-DIG_ANSWERS="192.0.2.54 portal.example.corp 10.212.50.1
-192.0.2.54 wiki.example.corp 10.212.50.2"
-: > "$DIG_CALLS"
-t 0 "the second GP DNS server is asked when the first stays silent" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(grep -c "^192.0.2.54 " "$DIG_CALLS")" = 3 ] && [ "$(grep -c "^192.0.2.53 " "$DIG_CALLS")" = 3 ] && [ "$(sed -n 1p "$DIG_CALLS")" = "192.0.2.53 portal.example.corp" ] && [ "$(sed -n 2p "$DIG_CALLS")" = "192.0.2.54 portal.example.corp" ]'
-
-: > "$DIG_CALLS"
-t 0 "GP down + AWS VPN full tunnel: the DNS guard stays idle instead of digging through the tunnel, rc=2" \
-  holds '[ "$(hosts_round "utun8 10.8.0.56" utun8 9)" = rc=2 ] && [ ! -s "$DIG_CALLS" ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.orig"'
-
-echo ""
-echo "== the whole path survives set -euo pipefail (like the guard subshells) =="
-survives_set_e() (
-  set -euo pipefail
-  IFACES=""; ROUTE_IF=en0
-  update_hosts >/dev/null 2>&1 || true
-  IFACES="utun8 10.8.0.56"; ROUTE_IF=utun8; set_vpn_clients 9
-  update_hosts >/dev/null 2>&1 || true
-  detect_gp_if >/dev/null
-  [ -z "$(_pinned_target_if "intranet.example.corp" gp "10.212.60.5" "" || true)" ]
-  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
-  detect_gp_if >/dev/null
-  update_hosts >/dev/null 2>&1 || true
-  echo ok
-)
-t 0 "GP down, AWS up and GP up: nothing kills the shell" survives_set_e
-
-echo ""
-echo "== resolver mode (GP_DNS_GUARD_MODE=resolver): /etc/resolver files instead of hosts =="
+echo "== DNS guard: the GP resolver files, only while GP is connected =="
 # In this mode the guard never resolves anything itself: it drops one file per
 # internal domain naming GP's DNS servers, and the system resolver does the asking
 RESOLVER_DIR="$TMP_DIR/resolver"
 RESOLVER_LIST_FILE="$TMP_DIR/state/resolver_files.list"
 mkdir -p "$RESOLVER_DIR"
-: > "$DIG_CALLS"     # earlier sections dug in hosts mode; the resolver section counts from zero
-
-resolver_round() { # resolver_round <ifaces> <routed if> [aws unit] → "rc=<n>" of one update_hosts call
-  (
-    GP_DNS_GUARD_MODE=resolver
-    IFACES="$1"; ROUTE_IF="$2"
-    set_vpn_clients "${3:-}"
-    local rc=0
-    update_hosts >/dev/null 2>&1 || rc=$?
-    echo "rc=$rc"
-  )
-}
+: > "$DIG_CALLS"
 
 managed_files() { # the managed files as "<domain>:<nameserver space...>" in glob order
   local f d=""
@@ -427,11 +346,8 @@ managed_files() { # the managed files as "<domain>:<nameserver space...>" in glo
   printf '%s' "$d"
 }
 
-printf '127.0.0.1\tlocalhost\n' > "$HOSTS_FILE"
-cp "$HOSTS_FILE" "$TMP_DIR/hosts.resolver-base"
-
-t 0 "GP not connected, no files: nothing to do, rc=1, hosts untouched" \
-  holds '[ "$(resolver_round "" en0)" = rc=1 ] && [ -z "$(managed_files)" ] && cmp -s "$HOSTS_FILE" "$TMP_DIR/hosts.resolver-base"'
+t 0 "GP not connected, no files: nothing to do, rc=1" \
+  holds '[ "$(resolver_round "" en0)" = rc=1 ] && [ -z "$(managed_files)" ]'
 
 t 0 "GP connected: one file per internal domain (even one the script cannot resolve itself), rc=0" \
   holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(managed_files)" = "offline.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 wiki.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
@@ -443,12 +359,11 @@ t 0 "same content on the next round: nothing rewritten, rc=1" \
   holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=1 ]'
 
 shrink_domains() ( # a domain dropped from the config: its file must go, rc=0
-  GP_DNS_GUARD_MODE=resolver
   IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3
   set_vpn_clients ""
   GP_INTERNAL_DOMAINS=("portal.example.corp")
   local rc=0
-  update_hosts >/dev/null 2>&1 || rc=$?
+  update_resolver_files >/dev/null 2>&1 || rc=$?
   echo "$rc $(managed_files)"
 )
 t 0 "a domain dropped from the config loses its file, rc=0" \
@@ -460,12 +375,28 @@ t 0 "GP disconnects: the remaining files are removed again, rc=2" \
 t 0 "GP reconnects: they come back, rc=0" \
   holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(managed_files)" != "" ]'
 
+t 0 "GP down + AWS VPN full tunnel: the DNS guard stays idle instead of steering at GP's DNS, rc=2" \
+  holds '[ "$(resolver_round "utun8 10.8.0.56" utun8 9)" = rc=2 ] && [ -z "$(managed_files)" ]'
+
 t 0 "coexisting_cleanup removes the managed files too" \
   holds 'coexisting_cleanup >/dev/null 2>&1; [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
 
-GP_DNS_GUARD_MODE=hosts
-t 0 "back in hosts mode the marker block is written again (the mode is a per-call switch)" \
-  holds '[ "$(hosts_round "utun3 10.212.7.9" utun3)" = rc=0 ] && grep -qF "$HOSTS_MARKER_BEGIN" "$HOSTS_FILE"'
+echo ""
+echo "== the whole path survives set -euo pipefail (like the guard subshells) =="
+survives_set_e() (
+  set -euo pipefail
+  IFACES=""; ROUTE_IF=en0
+  update_resolver_files >/dev/null 2>&1 || true
+  IFACES="utun8 10.8.0.56"; ROUTE_IF=utun8; set_vpn_clients 9
+  update_resolver_files >/dev/null 2>&1 || true
+  detect_gp_if >/dev/null
+  [ -z "$(_pinned_target_if "intranet.example.corp" gp "10.212.60.5" "" || true)" ]
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
+  detect_gp_if >/dev/null
+  update_resolver_files >/dev/null 2>&1 || true
+  echo ok
+)
+t 0 "GP down, AWS up and GP up: nothing kills the shell" survives_set_e
 
 echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"

@@ -22,15 +22,14 @@
 #                              coexistence management only (protected-route repair +
 #                              GP DNS guard)
 #
-# The multiple-vpn-coexisting-brook.sh / -tailscale.sh scripts are thin wrappers that
-# forward here with the channel preselected. Both channels share one run lock —
-# exactly one variant can run at a time, whichever it is.
+# Both channels share one run lock — exactly one variant can run at a time, whichever
+# it is.
 #
 # VPN coexistence (always running, independent of proxy mode and channel):
 #   - Protected-route repair guard: detects each VPN interface automatically, repairs
 #     subnet conflicts, woken by routing-table changes
-#   - GP internal-domain DNS guard: keeps GP's internal domains resolvable (hosts
-#     block or /etc/resolver files), only while GP is actually connected
+#   - GP internal-domain DNS guard: keeps GP's internal domains resolvable via
+#     /etc/resolver files, only while GP is actually connected
 #
 
 set -euo pipefail
@@ -67,9 +66,6 @@ Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy
                              coexistence management only
   --status                    show whether a run is live, and its VPN status (no root needed)
   --stop                      stop the running instance (its trap cleans everything up)
-
-  The multiple-vpn-coexisting-brook.sh / -tailscale.sh wrappers forward here with the
-  channel preselected.
 EOF
 }
 
@@ -101,7 +97,7 @@ esac
 source "./channels/$CHANNEL.sh"
 
 # Legacy state dirs of the pre-single-entry checkouts. A live run there must block
-# this one (its guards would fight ours over the same routes and /etc/hosts); the
+# this one (its guards would fight ours over the same routes); the
 # stale leftovers of dead runs are swept in step 0
 LEGACY_STATE_DIRS=("/tmp/aws-vpn-proxy" "/tmp/aws-vpn-proxy-tailscale")
 
@@ -123,7 +119,7 @@ parse_coexisting_args "$@"
 
 # ===== Check root =====
 if [ "$(id -u)" -ne 0 ]; then
-  err "Root privileges required (to create the TUN interface / change routes / /etc/hosts). Use: sudo bash $0"
+  err "Root privileges required (to create the TUN interface / change routes / write /etc/resolver). Use: sudo bash $0"
   exit 1
 fi
 
@@ -143,7 +139,7 @@ if [ "$ACTION" = stop ]; then
       err "The run (PID $RUN_PID) did not exit within 15 s; check its logs in $STATE_DIR"
       exit 1
     fi
-    ok "Stopped; routes + /etc/hosts cleaned up"
+    ok "Stopped; routes + resolver files cleaned up"
   else
     warn "Not running (no live lock in $LOCK_DIR)"
   fi
@@ -182,10 +178,10 @@ trap 'exit 143' TERM
 
 # ===== Step 0: clean up state left over from the last run (idempotent) =====
 log "Step 0: Cleaning up state from the previous run..."
-# Generic cleanup: stale daemons + /etc/hosts + protected routes
+# Generic cleanup: stale daemons + resolver files + protected routes
 coexisting_step0_cleanup
-# Legacy leftovers: dead guards' pid files, stale locks (the /etc/hosts marker and
-# the protected routes are the same as ours — already swept above)
+# Legacy leftovers: dead guards' pid files, stale locks (their pinned-route records are
+# swept by delete_protected_routes via LEGACY_STATE_DIRS)
 for _d in "${LEGACY_STATE_DIRS[@]}"; do
   [ -d "$_d" ] || continue
   kill_from_pidfile "$_d/route_guard.pid" "legacy route guard daemon"
@@ -247,7 +243,7 @@ DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)
 echo ""
 echo "Route guard PID: $RG_PID (log: $STATE_DIR/route_guard.log)"
 echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
-echo "Press Ctrl+C to exit; routes + /etc/hosts are cleaned up automatically."
+echo "Press Ctrl+C to exit; routes + GP resolver files are cleaned up automatically."
 echo ""
 
 # Keep running; MAIN_PID lets every guard know this script is its parent, so a

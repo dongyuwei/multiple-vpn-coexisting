@@ -22,7 +22,7 @@ fi
 set -uo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SCRIPT="$REPO_DIR/multiple-vpn-coexisting-brook.sh"
+SCRIPT="$REPO_DIR/multiple-vpn-coexisting.sh"
 MODULE="$REPO_DIR/channels/brook.sh"
 [ -f "$SCRIPT" ] || { echo "Error: $SCRIPT not found"; exit 1; }
 [ -f "$MODULE" ] || { echo "Error: $MODULE not found"; exit 1; }
