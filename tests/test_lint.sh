@@ -65,8 +65,9 @@ echo "== A foreground sleep would defer the INT/TERM/EXIT traps =="
 # the main script would sit there without cleaning anything up. The idle wait
 # must be `sleep <n> & wait`, which a signal interrupts at once (measured on
 # the bash 3.2 of macOS)
-absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL"
+absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"
 present "the brook channel idles with a background sleep and wait"     'sleep 86400 & wait' "$BROOK_CHANNEL"
+present "the tailscale channel idles with a background sleep and wait" 'sleep 86400 & wait' "$TS_CHANNEL"
 
 echo ""
 echo "== Every guard subshell owns its route monitor, and cleans it up =="
