@@ -93,8 +93,11 @@ export PATH="$TMP_DIR/mock:$PATH"
 
 echo "== Syntax checks =="
 t 0 "shared library bash -n"                   bash -n "$LIB"
-t 0 "brook main script bash -n"                bash -n "$REPO_DIR/multiple-vpn-coexisting-brook.sh"
-t 0 "tailscale main script bash -n"            bash -n "$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
+t 0 "entry script bash -n"                     bash -n "$REPO_DIR/multiple-vpn-coexisting.sh"
+t 0 "brook wrapper bash -n"                    bash -n "$REPO_DIR/multiple-vpn-coexisting-brook.sh"
+t 0 "tailscale wrapper bash -n"                bash -n "$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
+t 0 "brook channel module bash -n"             bash -n "$REPO_DIR/channels/brook.sh"
+t 0 "tailscale channel module bash -n"         bash -n "$REPO_DIR/channels/tailscale.sh"
 
 echo ""
 echo "== Load the shared library (mock environment) =="

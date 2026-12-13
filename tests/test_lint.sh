@@ -17,6 +17,7 @@ BROOK="$REPO_DIR/multiple-vpn-coexisting-brook.sh"
 TS="$REPO_DIR/multiple-vpn-coexisting-tailscale.sh"
 BROOK_CHANNEL="$REPO_DIR/channels/brook.sh"
 TS_CHANNEL="$REPO_DIR/channels/tailscale.sh"
+ENTRY="$REPO_DIR/multiple-vpn-coexisting.sh"
 
 PASS=0
 FAIL=0
@@ -56,7 +57,7 @@ body_has() { # body_has <description> <file> <function name> <ERE>
   fi
 }
 
-for f in "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"; do
+for f in "$SH" "$ENTRY" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"; do
   [ -f "$f" ] || { echo "Error: $f not found"; exit 1; }
 done
 
@@ -65,7 +66,7 @@ echo "== A foreground sleep would defer the INT/TERM/EXIT traps =="
 # the main script would sit there without cleaning anything up. The idle wait
 # must be `sleep <n> & wait`, which a signal interrupts at once (measured on
 # the bash 3.2 of macOS)
-absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$BROOK" "$TS" "$BROOK_CHANNEL" "$TS_CHANNEL"
+absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' \"$SH\" \"$ENTRY\" \"$BROOK\" \"$TS\" \"$BROOK_CHANNEL\" \"$TS_CHANNEL\"
 present "the brook channel idles with a background sleep and wait"     'sleep 86400 & wait' "$BROOK_CHANNEL"
 present "the tailscale channel idles with a background sleep and wait" 'sleep 86400 & wait' "$TS_CHANNEL"
 
@@ -85,10 +86,11 @@ body_has "the monitor's descriptor is closed inside a group" "$SH" "_route_monit
 absent "no bare \`exec fd<... 2>...\` anywhere"                      'exec +[0-9]+[<>][^ ]* +2>' "$SH" "$BROOK" "$TS"
 
 echo ""
-echo "== The two variants refuse to run together, from both sides =="
+echo "== The single entry, and the wrappers that forward to it =="
 present "the shared check exists"                          'refuse_if_sibling_running\(\) \{' "$SH"
-present "the brook variant checks the tailscale lock"      'refuse_if_sibling_running .*aws-vpn-proxy-tailscale' "$BROOK"
-present "the tailscale variant checks the brook lock"      'refuse_if_sibling_running "\$BROOK_STATE_DIR"' "$TS"
+present "the entry refuses live legacy-checkout runs"  'refuse_if_sibling_running' "$ENTRY"
+present "the brook wrapper forwards with --channel brook"      'exec bash ./multiple-vpn-coexisting.sh --channel brook "\$@"' "$BROOK"
+present "the tailscale wrapper forwards with --channel tailscale" 'exec bash ./multiple-vpn-coexisting.sh --channel tailscale "\$@"' "$TS"
 
 echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"

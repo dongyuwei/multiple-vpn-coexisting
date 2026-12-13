@@ -1,0 +1,214 @@
+#!/bin/bash
+#
+# multiple-vpn-coexisting.sh — the single entry point of multi-VPN coexistence
+#
+# One lifecycle (arguments, root check, run lock, traps, step 0, guards, status,
+# idle wait) and pluggable outer channels for the AWS VPN endpoint proxy. Each
+# channel is a sourceable module under channels/ implementing:
+#   channel_check_deps      proxy-mode dependency checks (exit on failure)
+#   channel_step0_extra     idempotent stale-state cleanup for step 0
+#   channel_cleanup_extra   exit cleanup
+#   channel_start_proxy     the proxy-mode steps
+#   channel_status_extra    the channel's own status lines
+#   channel_watch           block until the channel's main process ends
+#
+# Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy-for-aws-vpn]
+#   After startup, press Ctrl+C to exit; routes are cleaned up automatically
+#
+#   --channel brook|tailscale  which outer channel carries the AWS VPN endpoint:
+#                              brook     sing-box TUN (utun101) + local brook socks5 -> VPS
+#                              tailscale subnet routes via the SG node (no extra client deps)
+#   --proxy-for-aws-vpn        enable proxy mode (home networks); default false: VPN
+#                              coexistence management only (protected-route repair +
+#                              GP DNS guard)
+#
+# The multiple-vpn-coexisting-brook.sh / -tailscale.sh scripts are thin wrappers that
+# forward here with the channel preselected. Both channels share one run lock —
+# exactly one variant can run at a time, whichever it is.
+#
+# VPN coexistence (always running, independent of proxy mode and channel):
+#   - Protected-route repair guard: detects each VPN interface automatically, repairs
+#     subnet conflicts, woken by routing-table changes
+#   - GP internal-domain DNS guard: keeps GP's internal domains resolvable (hosts
+#     block or /etc/resolver files), only while GP is actually connected
+#
+
+set -euo pipefail
+
+# cd to the script's own directory so relative paths (./sing-box, ./sing-box-aws-vpn.json,
+# ./channels/...) work no matter where the script is invoked from
+cd "$(dirname "$0")"
+
+# ===== Parse arguments =====
+# --channel is ours; everything else goes to the shared parser (it acts only on
+# --proxy-for-aws-vpn and ignores the rest)
+CHANNEL="${COEXISTING_CHANNEL:-}"
+_prev=""
+for _a in "$@"; do
+  case "$_a" in
+    --channel=*) CHANNEL="${_a#*=}" ;;
+    --channel)   : ;;
+    *) [ "$_prev" = "--channel" ] && CHANNEL="$_a" ;;
+  esac
+  _prev="$_a"
+done
+
+usage() {
+  cat <<'EOF'
+Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy-for-aws-vpn]
+
+  --channel brook|tailscale  which outer channel carries the AWS VPN endpoint
+                             brook      sing-box TUN + local brook socks5 -> your VPS
+                             tailscale  subnet routes via the SG node (no extra client deps)
+  --proxy-for-aws-vpn        enable proxy mode (home networks); default false: VPN
+                             coexistence management only
+
+  The multiple-vpn-coexisting-brook.sh / -tailscale.sh wrappers forward here with the
+  channel preselected.
+EOF
+}
+
+# ===== State: one parent directory, per-channel subdirectories, one shared lock =====
+# The lock lives at the parent, so exactly one variant — of either channel — can run
+# at a time; logs and state files stay separated per channel
+STATE_DIR="/tmp/vpn-coexisting/$CHANNEL"
+# (read by the shared library's lock; it must be set before sourcing)
+# shellcheck disable=SC2034
+LOCK_DIR="/tmp/vpn-coexisting/run.lock"
+
+# ===== Source the shared library (STATE_DIR must be set before sourcing) =====
+# shellcheck disable=SC1091  # the shared library sits next to this script
+source ./vpn-coexisting-shared.sh
+
+# ===== Validate the channel, then source its module =====
+case "$CHANNEL" in
+  brook|tailscale) ;;
+  *)
+    if [ -n "$CHANNEL" ]; then
+      err "Unknown channel: $CHANNEL"
+    else
+      err "No channel given"
+    fi
+    usage
+    exit 1 ;;
+esac
+# shellcheck disable=SC1090  # the channel name is validated just above
+source "./channels/$CHANNEL.sh"
+
+# Legacy state dirs of the pre-single-entry checkouts. A live run there must block
+# this one (its guards would fight ours over the same routes and /etc/hosts); the
+# stale leftovers of dead runs are swept in step 0
+LEGACY_STATE_DIRS=("/tmp/aws-vpn-proxy" "/tmp/aws-vpn-proxy-tailscale")
+
+# Parse the remaining flags
+parse_coexisting_args "$@"
+
+# ===== Check root =====
+if [ "$(id -u)" -ne 0 ]; then
+  err "Root privileges required (to create the TUN interface / change routes / /etc/hosts). Use: sudo bash $0"
+  exit 1
+fi
+
+# ===== Initialization =====
+init_coexisting
+
+# ===== Dependency checks (proxy mode) =====
+if $PROXY_FOR_AWS_VPN; then
+  channel_check_deps
+fi
+
+# ===== Refuse live legacy-checkout runs =====
+for _d in "${LEGACY_STATE_DIRS[@]}"; do
+  refuse_if_sibling_running "$_d" "a run of an older checkout (lock in $_d)"
+done
+ok "Environment checks passed"
+
+# ===== Run lock (shared across channels: exactly one variant at a time) =====
+acquire_coexisting_lock
+
+# ===== Cleanup function =====
+cleanup() {
+  set +e  # cleanup must run to completion (especially releasing the run lock); no single failure may abort it
+  log "Starting cleanup..."
+  channel_cleanup_extra
+  coexisting_cleanup
+  ok "Cleanup done. Bye 👋"
+}
+# EXIT does all the cleanup; INT/TERM only exit (exit fires the EXIT trap), so cleanup never runs twice
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ===== Step 0: clean up state left over from the last run (idempotent) =====
+log "Step 0: Cleaning up state from the previous run..."
+# Generic cleanup: stale daemons + /etc/hosts + protected routes
+coexisting_step0_cleanup
+# Legacy leftovers: dead guards' pid files, stale locks (the /etc/hosts marker and
+# the protected routes are the same as ours — already swept above)
+for _d in "${LEGACY_STATE_DIRS[@]}"; do
+  [ -d "$_d" ] || continue
+  kill_from_pidfile "$_d/route_guard.pid" "legacy route guard daemon"
+  kill_from_pidfile "$_d/dns_guard.pid" "legacy DNS guard daemon"
+  kill_from_pidfile "$_d/endpoint_guard.pid" "legacy endpoint guard daemon"
+  rm -rf "$_d/run.lock" 2>/dev/null || true
+  log "Swept the legacy state directory $_d (logs kept)"
+done
+# Channel-specific stale state
+channel_step0_extra
+
+# ========================================================================
+# Proxy mode: the channel brings up its outer channel for the AWS endpoint
+# ========================================================================
+if $PROXY_FOR_AWS_VPN; then
+  channel_start_proxy
+fi
+
+# ========================================================================
+# VPN coexistence: protected-route repair + GP internal-domain DNS guard (always running)
+# ========================================================================
+
+# Start the route guard daemon (repairs protected-route conflicts)
+log "Starting the route guard daemon (monitors protected-route conflicts, auto-detects interfaces)..."
+start_route_guard
+
+# Repair the protected routes once right away
+log "Repairing protected routes once (prints only what was actually repaired)..."
+fix_protected_routes_once
+log "(no output = routes already correct or interfaces not ready; the guard will repair those automatically once the VPN is up)"
+
+# Start the DNS guard daemon (GP internal-domain resolution)
+log "Starting the DNS guard daemon (GP internal-domain resolution)..."
+start_dns_guard
+
+# ===== Status display =====
+echo ""
+if $PROXY_FOR_AWS_VPN; then
+  banner "$CHANNEL_BANNER"
+else
+  banner "VPN coexistence management is ready!"
+  echo ""
+  echo -e "  Channel:    ${YELLOW}$CHANNEL${NC}"
+  echo -e "  Proxy mode: ${YELLOW}off${NC} (office network; no need to proxy the AWS VPN)"
+  echo -e "  To enable the proxy: sudo bash $0 --channel $CHANNEL --proxy-for-aws-vpn"
+fi
+
+echo ""
+if $PROXY_FOR_AWS_VPN; then
+  echo "Now open the AWS VPN Client and connect."
+  echo ""
+  channel_status_extra
+fi
+
+show_coexisting_status
+
+RG_PID=$(cat "$ROUTE_GUARD_PID_FILE" 2>/dev/null || echo ?)
+DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)
+echo ""
+echo "Route guard PID: $RG_PID (log: $STATE_DIR/route_guard.log)"
+echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
+echo "Press Ctrl+C to exit; routes + /etc/hosts are cleaned up automatically."
+echo ""
+
+# Keep running
+log "Running... (Ctrl+C to exit)"
+channel_watch
