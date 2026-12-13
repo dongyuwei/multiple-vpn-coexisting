@@ -43,11 +43,14 @@ cd "$(dirname "$0")"
 # --channel is ours; everything else goes to the shared parser (it acts only on
 # --proxy-for-aws-vpn and ignores the rest)
 CHANNEL="${COEXISTING_CHANNEL:-}"
+ACTION=""                       # "" = run; "status" / "stop" = ask or stop the running instance
 _prev=""
 for _a in "$@"; do
   case "$_a" in
     --channel=*) CHANNEL="${_a#*=}" ;;
     --channel)   : ;;
+    --status)    ACTION="status" ;;
+    --stop)      ACTION="stop" ;;
     *) [ "$_prev" = "--channel" ] && CHANNEL="$_a" ;;
   esac
   _prev="$_a"
@@ -62,6 +65,8 @@ Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy
                              tailscale  subnet routes via the SG node (no extra client deps)
   --proxy-for-aws-vpn        enable proxy mode (home networks); default false: VPN
                              coexistence management only
+  --status                    show whether a run is live, and its VPN status (no root needed)
+  --stop                      stop the running instance (its trap cleans everything up)
 
   The multiple-vpn-coexisting-brook.sh / -tailscale.sh wrappers forward here with the
   channel preselected.
@@ -100,6 +105,19 @@ source "./channels/$CHANNEL.sh"
 # stale leftovers of dead runs are swept in step 0
 LEGACY_STATE_DIRS=("/tmp/aws-vpn-proxy" "/tmp/aws-vpn-proxy-tailscale")
 
+# ===== --status: ask without touching anything (no root needed) =====
+if [ "$ACTION" = status ]; then
+  RUN_PID=""
+  [ -f "$LOCK_DIR/pid" ] && RUN_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
+    ok "multiple-vpn-coexisting is running: channel $CHANNEL (PID $RUN_PID)"
+    show_coexisting_status
+    exit 0
+  fi
+  warn "Not running (no live lock in $LOCK_DIR)"
+  exit 1
+fi
+
 # Parse the remaining flags
 parse_coexisting_args "$@"
 
@@ -107,6 +125,29 @@ parse_coexisting_args "$@"
 if [ "$(id -u)" -ne 0 ]; then
   err "Root privileges required (to create the TUN interface / change routes / /etc/hosts). Use: sudo bash $0"
   exit 1
+fi
+
+# ===== --stop: TERM to the running main script; its EXIT trap does the cleanup =====
+if [ "$ACTION" = stop ]; then
+  RUN_PID=""
+  [ -f "$LOCK_DIR/pid" ] && RUN_PID=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
+    log "Stopping the run (PID $RUN_PID); its cleanup runs on exit..."
+    kill "$RUN_PID"
+    i=0
+    while [ "$i" -lt 30 ] && kill -0 "$RUN_PID" 2>/dev/null; do
+      sleep 0.5
+      i=$((i + 1))
+    done
+    if kill -0 "$RUN_PID" 2>/dev/null; then
+      err "The run (PID $RUN_PID) did not exit within 15 s; check its logs in $STATE_DIR"
+      exit 1
+    fi
+    ok "Stopped; routes + /etc/hosts cleaned up"
+  else
+    warn "Not running (no live lock in $LOCK_DIR)"
+  fi
+  exit 0
 fi
 
 # ===== Initialization =====
@@ -209,6 +250,8 @@ echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
 echo "Press Ctrl+C to exit; routes + /etc/hosts are cleaned up automatically."
 echo ""
 
-# Keep running
+# Keep running; MAIN_PID lets every guard know this script is its parent, so a
+# killed main cannot leave orphan guards behind (main_gone in the shared library)
+MAIN_PID=$$
 log "Running... (Ctrl+C to exit)"
 channel_watch

@@ -384,6 +384,7 @@ start_endpoint_guard() {
       else
         wait_route_event "$ENDPOINT_REPIN_INTERVAL" "$ENDPOINT_QUIET_INTERVAL"
       fi
+      main_gone && exit 0
     done
   ) >> "$STATE_DIR/endpoint_guard.log" 2>&1 &
   echo $! > "$ENDPOINT_GUARD_PID_FILE"

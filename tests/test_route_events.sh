@@ -408,5 +408,11 @@ else
 fi
 
 echo ""
+echo "== Guard supervision: an orphan guard knows its main died =="
+is "no MAIN_PID set: the guard runs as before"        "$(unset MAIN_PID; main_gone && echo died || echo runs)" "runs"
+is "a live main keeps the guard running"              "$(MAIN_PID=$$; main_gone && echo died || echo runs)" "runs"
+is "a dead main is detected"                          "$(MAIN_PID=999999; main_gone && echo died || echo runs)" "died"
+
+echo ""
 echo "Results: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -1098,6 +1098,15 @@ wait_route_event() {
   return 0
 }
 
+# True when the main script that started this guard is gone. A guard that keeps
+# running then is an orphan — changing routes and /etc/hosts with nobody watching —
+# so every guard loop checks once per round and exits
+main_gone() {
+  [ -n "${MAIN_PID:-}" ] || return 1
+  kill -0 "$MAIN_PID" 2>/dev/null && return 1
+  return 0
+}
+
 # What every guard subshell does first. It owns a route monitor, and must not
 # leave it behind: TERM is trapped so that stopping the guard runs the EXIT trap
 # (bash runs neither when it dies of an untrapped signal)
@@ -1119,6 +1128,7 @@ start_route_guard() {
       if command -v coexisting_guard_hook >/dev/null 2>&1; then
         coexisting_guard_hook || true
       fi
+      main_gone && exit 0
       wait_route_event "$ROUTE_GUARD_INTERVAL" "$ROUTE_GUARD_FALLBACK_INTERVAL"
     done
   ) >> "$STATE_DIR/route_guard.log" 2>&1 &
@@ -1153,6 +1163,7 @@ start_dns_guard() {
     _guard_shell_init
     while true; do
       wait_route_event "$DNS_GUARD_INTERVAL"
+      main_gone && exit 0
       hosts_rc=0
       update_hosts 2>/dev/null || hosts_rc=$?
       case "$hosts_rc" in
