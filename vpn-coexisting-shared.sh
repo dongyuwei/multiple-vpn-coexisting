@@ -100,6 +100,8 @@ ROUTE_GUARD_INTERVAL="${ROUTE_GUARD_INTERVAL:-5}"                      # route g
 ROUTE_GUARD_FALLBACK_INTERVAL="${ROUTE_GUARD_FALLBACK_INTERVAL:-30}"    # route guard, monitor trusted
 DNS_GUARD_INTERVAL="${DNS_GUARD_INTERVAL:-30}"                         # DNS guard, trusted or not
 SUPERVISOR_INTERVAL="${SUPERVISOR_INTERVAL:-15}"                       # main loop, guard liveness checks
+GP_LOG_DIR="${GP_LOG_DIR:-/Library/Logs/PaloAltoNetworks/GlobalProtect}"  # the GP client's own logs (tunnel-DNS discovery)
+GP_DNS_CACHE_TTL="${GP_DNS_CACHE_TTL:-60}"                             # how long a derived GP DNS list is trusted
 
 # Whether to proxy the AWS VPN (default false: office networks don't need it, home networks do)
 # (read by the main scripts)
@@ -413,9 +415,71 @@ _route_interface() {
 # `redirect-gateway def1`, which covers GP's DNS servers like any other address —
 # would lend GP its own utun and make GP look connected. _utun_is_not_gp keeps such
 # interfaces out of both probes
+
+# The tunnel DNS servers GP's gateway actually pushed, parsed from the client's own
+# connect-time logs: every connect appends the tunnel-config XML with a <dns> block
+# to /Library/Logs/PaloAltoNetworks/GlobalProtect/PanGPS*.log (the client itself
+# never registers the servers with the system resolver — scutil --dns shows
+# nothing). The most recently modified log's LAST block wins. Every candidate is
+# validated to route via the GP interface, so a stale log or a gateway-side change
+# cannot poison the result. Empty when no logs parse or nothing routes via it.
+# The GP macOS client's log format — a vendor detail; GP_DNS_SERVERS overrides.
+_detect_gp_dns_from_logs() {
+  [ -d "$GP_LOG_DIR" ] || return 0
+  local f
+  # the most recently modified PanGPS log carries the newest connect
+  f=$(find "$GP_LOG_DIR" -maxdepth 1 -name 'PanGPS*.log' -type f -exec stat -f '%m %N' {} + 2>/dev/null \
+    | sort -rn | head -1 | cut -d' ' -f2-)
+  [ -n "$f" ] || return 0
+  awk '/<dns>/{on=1; buf=""} on{buf=buf"\n"$0} /<\/dns>/{if(on)last=buf; on=0} END{print last}' "$f" \
+    | sed -n 's/.*<member>\([^<]*\)<\/member>.*/\1/p'
+}
+
+detect_gp_dns_servers() { # detect_gp_dns_servers <gp-interface>
+  local ip addrs=""
+  [ -n "$1" ] || return 0
+  # shellcheck disable=SC2086  # one candidate per word
+  for ip in $(_detect_gp_dns_from_logs); do
+    case "$ip" in
+      ''|*[!0-9.]*) continue ;;                # IPv4 members only: the XML carries no v6 here
+    esac
+    if route -n get "$ip" 2>/dev/null | grep -q "interface: $1"; then
+      addrs="$addrs$ip "
+    fi
+  done
+  printf '%s' "$addrs"
+}
+
+# The effective tunnel DNS servers of GP: the GP_DNS_SERVERS override when set,
+# else derived from GP's own connect-time logs and validated against the detected
+# GP interface. One server per line; empty when nothing is known. Derived results
+# are cached for GP_DNS_CACHE_TTL seconds — the log scan must not run on every
+# resolve.
+gp_dns_servers() {
+  case "${GP_DNS_SERVERS[*]-}" in
+    "") ;;                                       # unset or empty: auto-derive
+    *) printf '%s\n' "${GP_DNS_SERVERS[@]}"; return 0 ;;   # configured: override
+  esac
+  local cache="$STATE_DIR/gp_dns.cache" now mtime addrs
+  if [ -f "$cache" ]; then
+    now=$(date +%s)
+    mtime=$(stat -f %m "$cache" 2>/dev/null || echo 0)
+    if [ $(( now - mtime )) -lt "$GP_DNS_CACHE_TTL" ]; then
+      cat "$cache" 2>/dev/null
+      return 0
+    fi
+  fi
+  addrs=$(detect_gp_dns_servers "$(detect_gp_if || true)")
+  printf '%s\n' "$addrs" | tr ' ' '\n' > "$cache" 2>/dev/null || true
+  printf '%s\n' "$addrs" | tr ' ' '\n'
+  return 0
+}
+
 detect_gp_if() {
   local ns ifname hits
-  for ns in "${GP_DNS_SERVERS[@]}"; do
+  # Probe 1 only applies with configured servers (an empty GP_DNS_SERVERS means
+  # auto-derivation, which needs the interface first — the fingerprint finds it)
+  for ns in ${GP_DNS_SERVERS[@]+"${GP_DNS_SERVERS[@]}"}; do   # bash 3.2 + set -u: an empty array must not look unbound
     ifname=$(_route_interface "$ns")
     case "$ifname" in
       utun[0-9]*) ;;
@@ -572,10 +636,13 @@ _resolve_names() {
 # so callers can treat the two alike. A gp-role entry can only be resolved this way:
 # system DNS neither knows GP's internal zones nor routes its queries at GP's servers
 _resolve_names_gp() {
-  local name ns ip
+  local name ns ip ns_list
   [ $# -gt 0 ] || return 0
+  ns_list=$(gp_dns_servers)
+  [ -n "$ns_list" ] || return 0
   for name in "$@"; do
-    for ns in "${GP_DNS_SERVERS[@]}"; do
+    # shellcheck disable=SC2086  # one server per word
+    for ns in $ns_list; do
       ip=$(dig +short +time=2 +tries=1 "@$ns" "$name" 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$' | head -1 || true)
       [ -n "$ip" ] && { printf '%s %s\n' "$name" "$ip"; break; }
     done
@@ -614,10 +681,13 @@ _gp_answer_names() {
 # when dig is missing, no server answers, or there is nothing to ask: discovery then
 # simply finds nothing and the guard keeps its plain configured-domain behavior.
 _gp_cname_answers() { # _gp_cname_answers <name...>
-  local ns out
+  local ns out ns_list
   [ $# -gt 0 ] || return 0
   command -v dig >/dev/null 2>&1 || return 0
-  for ns in "${GP_DNS_SERVERS[@]}"; do
+  ns_list=$(gp_dns_servers)
+  [ -n "$ns_list" ] || return 0
+  # shellcheck disable=SC2086  # one server per word
+  for ns in $ns_list; do
     out=$(dig +noall +answer +time=2 +tries=1 "@$ns" "$@" 2>/dev/null || true)
     [ -n "$out" ] && { printf '%s\n' "$out" | _gp_answer_names; return 0; }
   done
@@ -930,10 +1000,16 @@ update_resolver_files() {
   fi
   # Phase 3: write one resolver file per managed domain; content-identical files stay
   want="$RESOLVER_MARKER"
-  for ns in "${GP_DNS_SERVERS[@]}"; do
+  # shellcheck disable=SC2086  # one server per word
+  for ns in $(gp_dns_servers); do
     want="$want
 nameserver $ns"
   done
+  case "$want" in
+    "$RESOLVER_MARKER")
+      warn "DNS guard: cannot determine GP's DNS servers; resolver files left untouched"
+      return 1 ;;
+  esac
   # shellcheck disable=SC2086  # the list is one domain per word on purpose
   for domain in $want_list; do
     file="$RESOLVER_DIR/$domain"

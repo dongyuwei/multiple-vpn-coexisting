@@ -231,7 +231,8 @@ domain map to", gate 2 only answers "which interface does this IP's packet leave
 **Scenario A: a GP intranet web domain (`GP_INTERNAL_DOMAINS`) → only the resolver file needed**
 
 - The domain lives in GP's private network and **only exists in GP's DNS** (the
-  `GP_DNS_SERVERS` in config.sh).
+  tunnel DNS servers the guard auto-derives from GlobalProtect's own logs, or the
+  `GP_DNS_SERVERS` override in config.sh).
 - The system's default DNS doesn't know it at all → gate 1 fails outright; without an IP,
   routing never even comes into play.
 - So the script drops `/etc/resolver/<domain>` files naming GP's DNS servers
@@ -368,7 +369,7 @@ The config block in `config.sh` (real values are gitignored along with the file;
 interface is auto-detected, so no `GP_IF` needs configuring):
 
 ```bash
-GP_DNS_SERVERS=("10.x.x.x" "10.y.y.y") # DNS servers pushed by GP (also used to detect the GP interface)
+GP_DNS_SERVERS=()                      # leave empty: auto-derived from GP's own connect-time logs (override to pin)
 GP_INTERNAL_DOMAINS=(
   "portal-qa.example.corp"
   "portal-dev.example.corp"
@@ -406,6 +407,11 @@ queried; the daemon just re-checks the interface.
 
 - Once GP is connected, the guard drops one `/etc/resolver/<domain>` file per internal
   domain, each naming GP's DNS servers (first line: the managed marker)
+- GP's tunnel DNS servers are discovered automatically: on every reconnect the gateway
+  pushes a tunnel-config XML — with a `<dns>` block — into GlobalProtect's own
+  connect-time logs, and the guard parses the newest block, validating every candidate
+  to route via the detected GP interface. The pool can rotate across reconnects and
+  this follows along; a `GP_DNS_SERVERS` entry overrides the derivation
 - Every host under the domain works — not only the ones listed; TTLs are honoured, and
   the system resolver does the asking. The guard itself digs GP's DNS once per round
   (one batched query, first GP server that answers wins) to follow CNAME chains: an

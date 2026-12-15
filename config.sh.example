@@ -25,7 +25,12 @@ PINNED_PROTECTED_ROUTES=(
 )
 
 # ===== DNS servers pushed by GP (resolves internal domains + detects the GP interface) =====
-GP_DNS_SERVERS=(192.0.2.53 192.0.2.54)
+# Leave EMPTY to auto-derive: each round the guard parses the tunnel-config XML the
+# gateway pushes into GlobalProtect's connect-time logs (PanGPS*.log, <dns><member>
+# blocks) and validates every candidate against the detected GP interface — the
+# gateway can rotate its DNS pool across reconnects and this follows along. Set
+# explicitly to override (e.g. if a GlobalProtect update changes the log format).
+GP_DNS_SERVERS=()
 
 # ===== Internal domains to resolve via GP DNS =====
 GP_INTERNAL_DOMAINS=(

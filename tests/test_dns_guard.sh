@@ -500,6 +500,62 @@ cleanup_removes_when_gp_down() (
 t 0 "cleanup with GP down: the kept files are removed after all" cleanup_removes_when_gp_down
 
 echo ""
+echo "== GP DNS auto-derivation: config override / log parsing / route validation =="
+# The gateway rotates its DNS pool across reconnects and the GP macOS client never
+# registers the servers with the system — the only discovery source is the client's
+# own connect-time logs (the tunnel-config XML with a <dns> block). Every candidate
+# must route via the detected GP interface, so stale logs cannot poison the result.
+GP_LOG_DIR="$TMP_DIR/gplogs"; mkdir -p "$GP_LOG_DIR"
+cat > "$GP_LOG_DIR/PanGPS.log" <<'EOF'
+P1-T1 12/15/2026 09:00:00: Debug: an older tunnel config
+		<gw-address>203.0.113.9</gw-address>
+		<dns>
+			<member>192.0.2.53</member>
+			<member>192.0.2.99</member>
+		</dns>
+P1-T1 12/15/2026 10:00:00: Debug: the newest tunnel config
+		<gw-address>203.0.113.9</gw-address>
+		<dns>
+			<member>192.0.2.54</member>
+		</dns>
+EOF
+
+t 0 "a configured GP_DNS_SERVERS overrides the logs" \
+  holds '[ "$(gp_dns_servers)" = "192.0.2.53
+192.0.2.54" ]'
+
+derive_from_logs() (
+  unset GP_DNS_SERVERS
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
+  rm -f "$STATE_DIR/gp_dns.cache"
+  gp_dns_servers
+)
+t 0 "without config: the newest <dns> block wins, route-validated via GP" \
+  holds '[ "$(derive_from_logs)" = "192.0.2.54" ]'
+
+derive_rejects_non_gp() (
+  unset GP_DNS_SERVERS
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3
+  ROUTE_IF_BY_DEST="192.0.2.54 en0"      # the newest block's server routed elsewhere
+  set_vpn_clients
+  rm -f "$STATE_DIR/gp_dns.cache"
+  gp_dns_servers
+)
+t 0 "a candidate not routed via the GP interface is rejected" \
+  holds '[ -z "$(derive_rejects_non_gp)" ]'
+
+derive_no_logs() (
+  unset GP_DNS_SERVERS
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
+  rm -f "$STATE_DIR/gp_dns.cache"
+  GP_LOG_DIR="$TMP_DIR/absent-gplogs" gp_dns_servers
+)
+t 0 "no GP logs: derivation yields nothing" \
+  holds '[ -z "$(derive_no_logs)" ]'
+
+rm -rf "$GP_LOG_DIR"
+
+echo ""
 echo "== the whole path survives set -euo pipefail (like the guard subshells) =="
 survives_set_e() (
   set -euo pipefail
