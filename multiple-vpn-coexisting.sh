@@ -209,6 +209,11 @@ fi
 # VPN coexistence: protected-route repair + GP internal-domain DNS guard (always running)
 # ========================================================================
 
+# Set before any guard forks: every guard reads it in main_gone to exit when
+# this script is killed outside the cleanup traps (an assignment after the
+# guards started would never reach their already-inherited environment)
+MAIN_PID=$$
+
 # Start the route guard daemon (repairs protected-route conflicts)
 log "Starting the route guard daemon (monitors protected-route conflicts, auto-detects interfaces)..."
 start_route_guard
@@ -251,8 +256,8 @@ echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
 echo "Press Ctrl+C to exit; routes + GP resolver files are cleaned up automatically."
 echo ""
 
-# Keep running; MAIN_PID lets every guard know this script is its parent, so a
-# killed main cannot leave orphan guards behind (main_gone in the shared library)
-MAIN_PID=$$
+# Keep running; MAIN_PID (set before the guards forked) lets every guard know
+# this script is its parent, so a killed main cannot leave orphan guards behind
+# (main_gone in the shared library); channel_watch supervises the guards
 log "Running... (Ctrl+C to exit)"
 channel_watch

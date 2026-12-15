@@ -387,6 +387,7 @@ start_endpoint_guard() {
   ) >> "$STATE_DIR/endpoint_guard.log" 2>&1 &
   echo $! > "$ENDPOINT_GUARD_PID_FILE"
   ok "Endpoint guard daemon started (PID $(cat "$ENDPOINT_GUARD_PID_FILE")): re-pins endpoint + brook bypass routes on every routing-table change, polling at most ${ENDPOINT_QUIET_INTERVAL}s apart"
+  register_guard_watch "$ENDPOINT_GUARD_PID_FILE" start_endpoint_guard
 }
 
 discover_endpoint_ips() {
@@ -616,13 +617,13 @@ channel_status_extra() {
 }
 
 # Block until the channel's main process ends (or forever, when none is running).
-# sing-box dying ends the run: the EXIT trap cleans everything up
+# sing-box dying ends the run: the EXIT trap cleans everything up. While it
+# lives, the guard daemons are supervised and restarted if they die
 channel_watch() {
   if $PROXY_FOR_AWS_VPN; then
+    idle_with_supervision "$SB_PID"
     wait "$SB_PID" 2>/dev/null || true
   else
-    # sleep in the background and wait: bash defers its INT/TERM/EXIT traps while
-    # it waits out a FOREGROUND command; in the background the traps run at once
-    sleep 86400 & wait
+    idle_with_supervision
   fi
 }

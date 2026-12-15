@@ -28,6 +28,11 @@ This project runs two background guards that keep every VPN on its own lane:
   automatically once GP drops). CNAME chains are followed too: every round the guard
   digs GP's DNS once (batched) and pins the internal-only CNAME targets the default
   resolver cannot reach, so macOS's out-of-scope CNAME chase cannot break them.
+- **Guard supervision** — the main loop checks every guard daemon's pid every 15
+  seconds and restarts a dead one on the spot: a guard used to be able to die
+  silently for the whole run (bash 3.2's `read -t` timeout rides on SIGALRM, and
+  one stray signal killed all three daemons at once). The guards ignore stray
+  SIGALRMs for the same reason.
 
 ### 2. AWS VPN SSO login from China (GFW)
 
@@ -110,6 +115,9 @@ AWS Client VPN、GlobalProtect（GP）、腾讯云 OpenVPN、NetBird 同时连�
   问 GP（GP 断开后自动移除）。CNAME 链也一并跟进：守护每轮向 GP DNS 批量查一次，
   默认解析器够不到的内网专用 CNAME 目标会自动单独建文件，macOS 的跨作用域 CNAME
   追踪因此不会断链。
+- **守护监督** —— 主循环每 15 秒检查一次各守护进程的 pid，死了立即拉起：此前守护
+  可能在整个运行期悄无声息地死掉（bash 3.2 的 `read -t` 超时依赖 SIGALRM，一次误伤
+  的信号曾让三个守护全灭）。守护内部同样忽略流浪的 SIGALRM。
 
 ### 2. 中国大陆的 AWS VPN SSO 登录问题（GFW）
 

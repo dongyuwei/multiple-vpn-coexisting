@@ -141,7 +141,7 @@ internal-domain DNS guard are woken by routing-table changes and poll at most ev
 | Batch resolution over ssh | generates 10 random-prefix hostnames locally and carries them all to SG in **one ssh** for a remote dig loop (dns.google DoH fallback without dig); stops early once 3 IPs are collected |
 | UDP OpenVPN probe | crafts the `P_CONTROL_HARD_RESET_CLIENT_V2` first packet; a `HARD_RESET_SERVER` reply confirms UDP 443 is alive (an `nc -uz` empty-packet probe proves nothing; TCP probing is fallback only) |
 | Single-session operations | resolution / withdrawal are both **1 ssh login**: the remote `bash -s` reads prefs → computes the diff → writes back within one session |
-| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; while GP is connected the DNS guard drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets are discovered and pinned by themselves — see the brook doc) |
+| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; while GP is connected the DNS guard drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets are discovered and pinned by themselves; the main loop restarts dead guards — see the brook doc) |
 
 ## Usage
 

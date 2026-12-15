@@ -96,6 +96,7 @@ is actually responsible for, see FAQ Q3.)
 | Route guard daemon | woken by every routing-table change (`route -n monitor`, a 30 s fallback poll) and repairs the DB routes automatically when GP or others take over (supports domains, so IP changes are followed too) |
 | Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (its own fast loop, woken by the routing-table change itself; until its monitor has delivered an event it polls every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, and once trusted it idles at most `ENDPOINT_QUIET_INTERVAL` seconds) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
 | Brook upstream bypass | `redirect-gateway def1` covers the whole IPv4 space except the endpoint /32 — including the brook client's own upstream (WSS to the VPS), dragging the tunnel's transport into the tunnel (a loop) and starving the data channel. The guard pins brook's established upstream peers back to the PHYSICAL default gateway (`route get default` — def1 outranks the default route but never replaces it), keeping the outer channel alive for the whole session. The pin exists **only while those /1 routes are installed** and is released as soon as they are gone: a standing static route would outlive a DHCP address change (e.g. after a router reboot) still bound to the interface's old address, after which every connection to the VPS fails locally with `EADDRNOTAVAIL` and the whole brook channel stays dead until the script is stopped. While pinned, the route is re-created whenever the physical path (interface, gateway, or interface address) changes |
+| RTM_MISS silencing | the route monitor delivers the kernel's per-dial "no route" events too; Go programs dialing AAAA records on an IPv4-only network produce one per attempt and wake the guards near-constantly. `/etc/hosts` pins of the affected names (the WSS endpoint, `dns.google`) suppress the AAAA lookups at the source — see "When the guard wakes every second: RTM_MISS storms and /etc/hosts pins" |
 
 ### Dead ends already explored (so you don't have to)
 
@@ -416,6 +417,63 @@ queried; the daemon just re-checks the interface.
 - On exit, the managed files are removed automatically
 - If a domain falls within netbird's route scope (NetBird connected), netbird DNS
   resolves it dynamically and the resolver file is **not** dropped
+- The guards themselves are supervised: the main loop checks every daemon's pid every
+  15 seconds and restarts a dead one (a warning in the main output says so), so a
+  lost daemon cannot stay lost for the whole run. Stray SIGALRMs — the signal bash
+  3.2's `read -t` timeout is built on, which once killed all three daemons within a
+  minute of startup — are ignored inside the guards
+
+## When the guard wakes every second: RTM_MISS storms and /etc/hosts pins
+
+The route monitor (`route -n monitor`) delivers **every** routing-socket message,
+and `RTM_MISS: Lookup failed` — the kernel's per-dial "no route to this address"
+event — is one of them. On an IPv4-only network, any program that dials an AAAA
+record (Go programs like brook try the resolved addresses in order) produces one
+RTM_MISS per attempt, and every reconnect/keepalive repeats it: the monitor then
+wakes the guards nearly every second. Since guard supervision landed this is
+harmless (each wake is a cheap round), but it is worth silencing at the source —
+and it was exactly this storm that exposed the bash 3.2 SIGALRM fragility.
+
+### Finding who dials what
+
+```bash
+# sample the monitor and extract the missed destinations
+( route -n monitor & MP=$!; sleep 10; kill $MP ) > /tmp/miss.txt 2>&1
+grep -A4 RTM_MISS /tmp/miss.txt | grep -E '^ [0-9a-f:]+$' | sort | uniq -c
+
+# attribute an address: reverse DNS, then catch the owning process during a burst
+dig -x <the-ipv6-address> +short
+lsof -nP -i6 | grep -E 'SYN|<address-prefix>'
+```
+
+RTM_MISS events carry no pid (`pid: 0`), so attribution combines three signals:
+which provider the address range belongs to, which process holds IPv6 sockets while
+a burst is happening, and which configured service references that name.
+
+### The fix: pin the name to its IPv4 in /etc/hosts
+
+A hosts entry puts the pinned IPv4 **first** in getaddrinfo's results (macOS merges
+hosts and DNS answers rather than picking one, but hosts entries lead), so the
+dialer succeeds on IPv4 and never falls through to the AAAA candidates:
+
+```bash
+203.0.113.10    wss.example.com     # the brook VPS (the WSS endpoint)
+8.8.8.8         dns.google          # sing-box's DoH server (public name, safe to pin)
+```
+
+Notes:
+
+- Go programs (brook) read `/etc/hosts`, so this works for them; existing
+  connections keep running and new dials pick the pin up immediately — no restart
+  of brook is needed
+- `dig` does **not** read `/etc/hosts` — verify with
+  `dscacheutil -q host -a name <domain>` instead: the pinned IPv4 must come first
+  (macOS may still append the DNS answers after it — the dialer simply never
+  reaches them once IPv4 connects)
+- a hosts pin is static: remember it when the server IP changes (a VPS IP rarely
+  does), and when the DNS record changes on purpose
+- after pinning, re-sample the monitor: the RTM_MISS rate for that name should be
+  zero
 
 ## File inventory
 

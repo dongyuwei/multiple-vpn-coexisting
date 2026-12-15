@@ -65,8 +65,10 @@ echo "== A foreground sleep would defer the INT/TERM/EXIT traps =="
 # must be `sleep <n> & wait`, which a signal interrupts at once (measured on
 # the bash 3.2 of macOS)
 absent "no \`while true; do sleep ...\; done\` loop anywhere"        'while +true; *do +sleep' "$SH" "$ENTRY" "$BROOK_CHANNEL" "$TS_CHANNEL"
-present "the brook channel idles with a background sleep and wait"     'sleep 86400 & wait' "$BROOK_CHANNEL"
-present "the tailscale channel idles with a background sleep and wait" 'sleep 86400 & wait' "$TS_CHANNEL"
+present "the supervised idle loop waits out a background sleep (traps run at once)" \
+  'sleep "\$SUPERVISOR_INTERVAL" & wait "\$!"' "$SH"
+absent "no channel-owned 86400 idling remains (supervision owns the idle wait)" \
+  'sleep 86400 & wait' "$BROOK_CHANNEL" "$TS_CHANNEL"
 
 echo ""
 echo "== Every guard subshell owns its route monitor, and cleans it up =="
@@ -74,7 +76,14 @@ body_has "the route guard subshell installs the TERM/EXIT traps"   "$SH"    "sta
 body_has "the DNS guard subshell installs the TERM/EXIT traps"     "$SH"    "start_dns_guard"      "_guard_shell_init"
 body_has "the endpoint guard subshell installs the TERM/EXIT traps" "$BROOK_CHANNEL" "start_endpoint_guard" "_guard_shell_init"
 body_has "the guard init traps TERM so the EXIT trap runs"          "$SH"    "_guard_shell_init"    "exit 143"
+body_has "the guard init ignores stray SIGALRM (bash 3.2 read -t race)" "$SH" "_guard_shell_init"   "trap '' ALRM"
 body_has "the EXIT trap stops the monitor"                          "$SH"    "_route_monitor_close" "kill"
+body_has "the route guard registers for supervision"                "$SH"    "start_route_guard"    "register_guard_watch"
+body_has "the DNS guard registers for supervision"                  "$SH"    "start_dns_guard"      "register_guard_watch"
+body_has "the endpoint guard registers for supervision"             "$BROOK_CHANNEL" "start_endpoint_guard" "register_guard_watch"
+body_has "the idle loop runs the guard supervision"                 "$SH"    "idle_with_supervision" "supervise_guards"
+body_has "channel_watch supervises the guards (brook)"              "$BROOK_CHANNEL" "channel_watch"        "idle_with_supervision"
+body_has "channel_watch supervises the guards (tailscale)"          "$TS_CHANNEL"   "channel_watch"        "idle_with_supervision"
 
 echo ""
 echo "== Every exec with a redirection only must not carry a permanent one =="

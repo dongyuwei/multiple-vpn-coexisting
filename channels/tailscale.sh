@@ -396,9 +396,8 @@ channel_status_extra() {
   for ip in $UNIQUE_IPS; do echo "  - $ip"; done
 }
 
-# No channel-owned process to watch: the entry idles until interrupted
+# No channel-owned process to watch: the entry idles until interrupted, while
+# supervising the guard daemons
 channel_watch() {
-  # sleep in the background and wait: bash defers its INT/TERM/EXIT traps while
-  # it waits out a FOREGROUND command; in the background the traps run at once
-  sleep 86400 & wait
+  idle_with_supervision
 }

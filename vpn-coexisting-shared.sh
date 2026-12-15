@@ -99,6 +99,7 @@ RESOLVER_MARKER="# managed by multiple-vpn-coexisting (GP internal domains)"
 ROUTE_GUARD_INTERVAL="${ROUTE_GUARD_INTERVAL:-5}"                      # route guard, monitor not trusted yet
 ROUTE_GUARD_FALLBACK_INTERVAL="${ROUTE_GUARD_FALLBACK_INTERVAL:-30}"    # route guard, monitor trusted
 DNS_GUARD_INTERVAL="${DNS_GUARD_INTERVAL:-30}"                         # DNS guard, trusted or not
+SUPERVISOR_INTERVAL="${SUPERVISOR_INTERVAL:-15}"                       # main loop, guard liveness checks
 
 # Whether to proxy the AWS VPN (default false: office networks don't need it, home networks do)
 # (read by the main scripts)
@@ -1189,6 +1190,17 @@ main_gone() {
 _guard_shell_init() {
   trap 'exit 143' TERM
   trap '_route_monitor_close' EXIT
+  # read -t implements its timeout via alarm()/SIGALRM, and bash 3.2 has known
+  # delivery races around that: under a chatty route monitor (RTM_MISS events
+  # arrive every second or so on some networks) the alarm can fire outside
+  # read's own handler window, and the default disposition then kills the whole
+  # guard — all three daemons were once lost to "Alarm clock: 14" within a
+  # minute of startup, silently, while the main script kept running. Outside a
+  # read window SIGALRM has no meaning in this design, and read installs its
+  # own handler over ours and restores it afterwards, so ignoring it here is
+  # exactly the right disposition. A main-loop supervisor additionally catches
+  # whatever else might still kill a guard (see supervise_guards).
+  trap '' ALRM
 }
 
 # ===== Daemon management =====
@@ -1211,6 +1223,7 @@ start_route_guard() {
   local rg_pid=$!
   echo "$rg_pid" > "$ROUTE_GUARD_PID_FILE"
   ok "Route guard daemon started (PID $rg_pid): a round on every routing-table change, polling at most ${ROUTE_GUARD_FALLBACK_INTERVAL}s apart"
+  register_guard_watch "$ROUTE_GUARD_PID_FILE" start_route_guard
 }
 
 # Flush the system DNS cache so a hosts change takes effect at once
@@ -1257,6 +1270,56 @@ start_dns_guard() {
   local dg_pid=$!
   echo "$dg_pid" > "$DNS_GUARD_PID_FILE"
   ok "DNS guard daemon started (PID $dg_pid), woken by routing-table changes and otherwise re-checking every ${DNS_GUARD_INTERVAL}s"
+  register_guard_watch "$DNS_GUARD_PID_FILE" start_dns_guard
+}
+
+# ===== Guard supervision =====
+# The main loop checks every registered guard daemon's pid once per
+# SUPERVISOR_INTERVAL and restarts the dead ones: a guard killed by something
+# the traps do not cover used to stay dead silently for the whole run (all
+# three were once lost to SIGALRM while the main script kept going). Guards
+# register themselves when they start, so supervision covers exactly what is
+# running — and a future daemon gets it for free by registering in its starter.
+
+GUARD_WATCHES=" "                    # "pidfile|start-function" entries, space-padded
+                                     # (the leading space makes the exact-entry dedupe work)
+
+register_guard_watch() { # register_guard_watch <pidfile> <start-function>
+  local entry="$1|$2"
+  case "$GUARD_WATCHES" in *" $entry "*) return 0 ;; esac
+  GUARD_WATCHES="$GUARD_WATCHES$entry "
+  return 0
+}
+
+supervise_guards() { # supervise_guards — restart every registered guard whose pid is dead
+  local pair pf fn pid
+  # shellcheck disable=SC2086  # the list is one pidfile|function pair per word
+  for pair in $GUARD_WATCHES; do
+    pf="${pair%%|*}"
+    fn="${pair#*|}"
+    pid=$(cat "$pf" 2>/dev/null || true)
+    case "$pid" in ''|*[!0-9]*) pid="" ;; esac
+    if [ -z "$pid" ] || ! _pid_alive "$pid"; then
+      warn "The $fn guard is not running (pid ${pid:-none}); restarting it"
+      "$fn" || true
+    fi
+  done
+  return 0
+}
+
+idle_with_supervision() { # idle_with_supervision [watch-pid] — supervise the guard
+  # daemons until the given process dies ("" = run forever, until a signal ends
+  # the run). The sleep runs in the background and is waited on: bash defers its
+  # INT/TERM/EXIT traps while it waits out a FOREGROUND command, and in the
+  # background the traps run at once. The waits also reap any dead guard, so the
+  # pid checks below never see a zombie as alive
+  while :; do
+    if [ -n "${1:-}" ]; then
+      _pid_alive "$1" 2>/dev/null || return 0
+    fi
+    sleep "$SUPERVISOR_INTERVAL" & wait "$!" || true
+    supervise_guards || true
+  done
 }
 
 # ===== Cleanup (generic part) =====
