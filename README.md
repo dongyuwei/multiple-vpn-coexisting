@@ -25,7 +25,9 @@ This project runs two background guards that keep every VPN on its own lane:
 - **DNS guard** — woken by the same routing-table changes and otherwise every 30
   seconds; while GP is connected it drops one `/etc/resolver` file per GP internal
   domain naming GP's DNS servers, so the system resolver asks GP directly (removed
-  automatically once GP drops).
+  automatically once GP drops). CNAME chains are followed too: every round the guard
+  digs GP's DNS once (batched) and pins the internal-only CNAME targets the default
+  resolver cannot reach, so macOS's out-of-scope CNAME chase cannot break them.
 
 ### 2. AWS VPN SSO login from China (GFW)
 
@@ -105,7 +107,9 @@ AWS Client VPN、GlobalProtect（GP）、腾讯云 OpenVPN、NetBird 同时连�
   接口每次实时探测（绝不硬编码 utun 编号），被 NetBird 覆盖的条目自动交给 NetBird。
 - **DNS 守护** —— 被同样的路由表变化唤醒，否则每 30 秒一次；GP 连接期间在
   `/etc/resolver` 下为每个 GP 内部域名放一个指向 GP DNS 的文件，系统解析器因此直接
-  问 GP（GP 断开后自动移除）。
+  问 GP（GP 断开后自动移除）。CNAME 链也一并跟进：守护每轮向 GP DNS 批量查一次，
+  默认解析器够不到的内网专用 CNAME 目标会自动单独建文件，macOS 的跨作用域 CNAME
+  追踪因此不会断链。
 
 ### 2. 中国大陆的 AWS VPN SSO 登录问题（GFW）
 

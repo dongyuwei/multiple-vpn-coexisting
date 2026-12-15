@@ -141,7 +141,7 @@ internal-domain DNS guard are woken by routing-table changes and poll at most ev
 | Batch resolution over ssh | generates 10 random-prefix hostnames locally and carries them all to SG in **one ssh** for a remote dig loop (dns.google DoH fallback without dig); stops early once 3 IPs are collected |
 | UDP OpenVPN probe | crafts the `P_CONTROL_HARD_RESET_CLIENT_V2` first packet; a `HARD_RESET_SERVER` reply confirms UDP 443 is alive (an `nc -uz` empty-packet probe proves nothing; TCP probing is fallback only) |
 | Single-session operations | resolution / withdrawal are both **1 ssh login**: the remote `bash -s` reads prefs → computes the diff → writes back within one session |
-| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; while GP is connected the DNS guard drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops) |
+| Route / DNS guards | identical to the brook variant (both woken by routing-table changes with a 30 s fallback poll; while GP is connected the DNS guard drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets are discovered and pinned by themselves — see the brook doc) |
 
 ## Usage
 
@@ -231,7 +231,7 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 **VPN coexistence management (steps 5–7, always running)**:
 5. **Start the route guard daemon** (repairs DB route conflicts every 5 seconds)
 6. **Repair the DB routes once immediately**
-7. **Start the DNS guard daemon** (while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops)
+7. **Start the DNS guard daemon** (while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets get pinned automatically)
 
 `Ctrl+C` exit cleans up automatically: withdraws the server /32s (1 ssh; tailscaled
 removes the local routes automatically) + removes protected routes + removes the GP

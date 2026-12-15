@@ -387,6 +387,15 @@ GP_INTERNAL_DOMAINS=(
 )
 ```
 
+One thing you never have to worry about: a domain whose record is a **CNAME to another
+GP-internal name**. macOS chases that target outside the resolver scope — mDNSResponder
+re-resolves it with the resolver owning the target's domain — so the target needs a
+resolver file of its own. The guard discovers such targets by itself, every round, and
+pins the ones the default resolver cannot reach; they show up in `--status` as
+"(auto-discovered CNAME target)" and are pruned again once GP's DNS stops answering for
+them. Listing them in the config still works (and serves as a fallback for when `dig`
+is unavailable), it is just no longer required.
+
 ### How it works
 
 **The domains are only touched while GP is actually connected** — a GlobalProtect app
@@ -397,7 +406,10 @@ queried; the daemon just re-checks the interface.
 - Once GP is connected, the guard drops one `/etc/resolver/<domain>` file per internal
   domain, each naming GP's DNS servers (first line: the managed marker)
 - Every host under the domain works — not only the ones listed; TTLs are honoured, and
-  the script itself makes no DNS queries at all: the system resolver does the asking
+  the system resolver does the asking. The guard itself digs GP's DNS once per round
+  (one batched query, first GP server that answers wins) to follow CNAME chains: an
+  internal-only CNAME target the default resolver cannot reach gets a resolver file of
+  its own, and a target GP's DNS stops answering for is pruned again
 - When GP disconnects, the files are removed again: stale files would keep steering
   their domains' queries at GP's DNS (overriding the system resolver and NetBird's DNS)
   for domains this script no longer answers for. They come back once GP reconnects

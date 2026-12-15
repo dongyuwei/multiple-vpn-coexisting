@@ -154,24 +154,45 @@ lsof() { # lsof -nP -p <pid> ...: the utun_control line of that process, real fo
 }
 
 DIG_CALLS="$TMP_DIR/dig.calls"; : > "$DIG_CALLS"
-dig() { # dig +short ... @<server> <domain>
-  local server="" domain=""
+dig() { # dig [+noall +answer] [+short] +time=2 +tries=1 [@<server>] <name>...
+  # DIG_ANSWERS rows are "<dns server> <name> <value>", one match printed per queried
+  # name; the token SYSTEM stands for the calls the library makes without an @server
+  # (the default resolver). A value "cname:<target>" answers with a CNAME. +noall asks
+  # for the owner style the library parses ("name. 300 IN TYPE value"), anything else
+  # gets +short's bare values
+  local server="SYSTEM" noall="" name row
   while [ $# -gt 0 ]; do
     case "$1" in
       @*) server="${1#@}" ;;
+      +noall) noall=1 ;;
+      +*) ;;
       -*) ;;
-      *)  domain="$1" ;;
+      *)  break ;;
     esac
     shift
   done
-  echo "$server $domain" >> "$DIG_CALLS"
-  local s d ip
-  while read -r s d ip _; do
-    if [ "$s" = "$server" ] && [ "$d" = "$domain" ]; then
-      echo "$ip"
-      return 0
-    fi
-  done <<< "$DIG_ANSWERS"
+  for name in "$@"; do
+    echo "$server $name" >> "$DIG_CALLS"
+    while read -r row; do
+      set -- $row
+      [ "${1:-}" = "$server" ] || continue
+      [ "${2:-}" = "$name" ] || continue
+      case "${3:-}" in
+        cname:*)
+          if [ -n "$noall" ]; then
+            printf '%s.\t300\tIN\tCNAME\t%s.\n' "$name" "${3#cname:}"
+          else
+            printf '%s.\n' "${3#cname:}"
+          fi ;;
+        *)
+          if [ -n "$noall" ]; then
+            printf '%s.\t300\tIN\tA\t%s\n' "$name" "${3:-}"
+          else
+            printf '%s\n' "${3:-}"
+          fi ;;
+      esac
+    done <<< "$DIG_ANSWERS"
+  done
   return 0
 }
 
@@ -352,8 +373,8 @@ t 0 "GP not connected, no files: nothing to do, rc=1" \
 t 0 "GP connected: one file per internal domain (even one the script cannot resolve itself), rc=0" \
   holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=0 ] && [ "$(managed_files)" = "offline.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 wiki.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
 
-t 0 "the files carry the marker, name every GP DNS server, and no DNS query was made" \
-  holds '[ "$(head -1 "$RESOLVER_DIR/portal.example.corp")" = "# managed by multiple-vpn-coexisting (GP internal domains)" ] && [ "$(grep -c "^nameserver " "$RESOLVER_DIR/wiki.example.corp")" = 2 ] && [ ! -s "$DIG_CALLS" ]'
+t 0 "the files carry the marker, name every GP DNS server, and the round asked both GP servers for all 3 domains (2 batched digs, 6 names logged)" \
+  holds '[ "$(head -1 "$RESOLVER_DIR/portal.example.corp")" = "# managed by multiple-vpn-coexisting (GP internal domains)" ] && [ "$(grep -c "^nameserver " "$RESOLVER_DIR/wiki.example.corp")" = 2 ] && [ "$(grep -c . "$DIG_CALLS")" = 6 ]'
 
 t 0 "same content on the next round: nothing rewritten, rc=1" \
   holds '[ "$(resolver_round "utun3 10.212.7.9" utun3)" = rc=1 ]'
@@ -382,6 +403,82 @@ t 0 "coexisting_cleanup removes the managed files too" \
   holds 'coexisting_cleanup >/dev/null 2>&1; [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
 
 echo ""
+echo "== DNS guard: CNAME targets discovered and pinned by themselves =="
+# macOS chases a CNAME across resolver scopes: after the scoped resolver answers with
+# a CNAME, mDNSResponder re-resolves the target with the resolver owning the target's
+# domain. A leaf whose record is a CNAME to another GP-internal name (one no public
+# resolver knows) therefore needs the target pinned too — so the guard asks GP's DNS
+# for the whole chain every round and pins what the default resolver cannot reach
+cname_rows_pin="192.0.2.53 portal.example.corp cname:db-internal.example.corp
+192.0.2.53 db-internal.example.corp 192.0.2.77"
+cname_rows_public="192.0.2.53 portal.example.corp cname:portal-elb.amazonaws.com
+192.0.2.53 portal-elb.amazonaws.com 192.0.2.88
+SYSTEM portal-elb.amazonaws.com 192.0.2.88"
+cname_rows_direct="192.0.2.53 portal.example.corp 192.0.2.11"
+cname_round() { # cname_round <rows> <domain...> → "rc=<n> <managed files>" — one guard
+  # round with its own dig answers, GP_INTERNAL_DOMAINS and, via CNAME_IFACES, its own
+  # interface table
+  local rc=0
+  DIG_ANSWERS="$1"; shift
+  GP_INTERNAL_DOMAINS=("$@")
+  IFACES="${CNAME_IFACES:-utun3 10.212.7.9}"; ROUTE_IF=utun3
+  set_vpn_clients
+  update_resolver_files >/dev/null 2>&1 || rc=$?
+  echo "rc=$rc $(managed_files)"
+}
+
+t 0 "a CNAME to another GP-internal name: the target gets its own file, rc=0" \
+  holds '[ "$(cname_round "$cname_rows_pin" portal.example.corp)" = "rc=0 db-internal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+t 0 "a CNAME to a public name the default resolver resolves: no file for the target, and GP's silence about an earlier target prunes it, rc=0" \
+  holds '[ "$(cname_round "$cname_rows_public" portal.example.corp)" = "rc=0 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+t 0 "a candidate already covered by a configured parent domain: no extra file, rc=0" \
+  holds '[ "$(cname_round "192.0.2.53 example.corp cname:apps.example.corp
+192.0.2.53 apps.example.corp 192.0.2.90" example.corp)" = "rc=0 example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+prune_scenario() { # re-pin the target, then GP stops answering for it
+  cname_round "$cname_rows_pin" portal.example.corp >/dev/null
+  cname_round "$cname_rows_direct" portal.example.corp
+}
+t 0 "GP stops answering for a pinned target: the file is pruned, rc=0" \
+  holds '[ "$(prune_scenario)" = "rc=0 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+dig_broken_inert() ( # a failing dig must leave the configured files alone
+  dig() { return 127; }
+  cname_round "$cname_rows_pin" portal.example.corp
+)
+t 0 "a failing dig makes discovery inert: only the configured file, rc=1" \
+  holds '[ "$(dig_broken_inert)" = "rc=1 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+netbird_takes_over() ( # netbird owns the target's domain: it must not stay pinned
+  cname_round "$cname_rows_pin" portal.example.corp >/dev/null
+  mkdir -p "$TMP_DIR/nbmock"
+  cat > "$TMP_DIR/nbmock/netbird" <<'EOF'
+#!/bin/bash
+case "$1" in
+  status) echo "NetBird IP: 100.64.0.2/16" ;;
+  *) cat <<'ROUTES'
+  - ID: db-route
+    Domains: db-internal.example.corp
+    Status: Selected
+    Resolved IPs: -
+ROUTES
+  ;;
+esac
+EOF
+  chmod +x "$TMP_DIR/nbmock/netbird"
+  CNAME_IFACES=$'utun3 10.212.7.9\nutun9 100.64.0.2' \
+    PATH="$TMP_DIR/nbmock:$PATH" \
+    cname_round "$cname_rows_pin" portal.example.corp
+)
+t 0 "netbird takes the target's domain over: its file is dropped, rc=0" \
+  holds '[ "$(netbird_takes_over)" = "rc=0 portal.example.corp:nameserver 192.0.2.53 nameserver 192.0.2.54 " ]'
+
+t 0 "GP disconnects: the discovered files go with the configured ones, rc=2" \
+  holds '[ "$(resolver_round "" en0)" = rc=2 ] && [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
+
+echo ""
 echo "== the whole path survives set -euo pipefail (like the guard subshells) =="
 survives_set_e() (
   set -euo pipefail
@@ -393,6 +490,8 @@ survives_set_e() (
   [ -z "$(_pinned_target_if "intranet.example.corp" gp "10.212.60.5" "" || true)" ]
   IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
   detect_gp_if >/dev/null
+  update_resolver_files >/dev/null 2>&1 || true
+  DIG_ANSWERS="$cname_rows_pin"
   update_resolver_files >/dev/null 2>&1 || true
   echo ok
 )

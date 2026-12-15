@@ -39,6 +39,11 @@ GP_INTERNAL_DOMAINS=(
 # honoured, nothing needs refreshing. (This is the only mechanism — the earlier
 # /etc/hosts mechanism and its GP_DNS_GUARD_MODE switch are gone. A leftover
 # GP_DNS_GUARD_MODE line in an existing config.sh is simply ignored.)
+# A domain whose record is a CNAME to another GP-internal name is handled by itself:
+# macOS chases that target outside the resolver scope, so the guard discovers such
+# targets every round and pins the ones the default resolver cannot reach — no need
+# to list them here (though an explicit entry still works, as a fallback for when
+# dig is unavailable).
 
 # ===== GP interface IP subnet fingerprint (fallback probe in detect_gp_if) =====
 # An ERE regex for the IP prefix GP assigns to this machine (e.g. GP-assigned IPs start

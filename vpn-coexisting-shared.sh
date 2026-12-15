@@ -582,6 +582,79 @@ _resolve_names_gp() {
   return 0
 }
 
+# Parse dig "+noall +answer" output from stdin: print one name per line — every owner
+# the answer section names plus every CNAME target — deduped, trailing dots stripped.
+# Answer lines look like "owner. 300 IN CNAME target." / "owner. 300 IN A 1.2.3.4"
+_gp_answer_names() {
+  local owner type rest seen=" " name names
+  while read -r owner _ _ type rest; do
+    case "$owner" in
+      ';;'*) continue ;;                        # section headers of other dig builds
+    esac
+    names="${owner%.}"
+    case "$type" in
+      CNAME) names="$names ${rest%% *}" ;;      # the target the owner points at
+    esac
+    # shellcheck disable=SC2086  # the two words never contain spaces
+    for name in $names; do
+      name="${name%.}"
+      case "$name" in "") continue ;; esac
+      case "$seen" in *" $name "*) continue ;; esac
+      seen="$seen$name "
+      printf '%s\n' "$name"
+    done
+  done
+  return 0
+}
+
+# The names one batched dig at GP's DNS answered for — every owner plus every CNAME
+# target of the whole chain (see _gp_answer_names). One dig for all names, first GP
+# server that produces any answer wins — the same economy as _resolve_names. Empty
+# when dig is missing, no server answers, or there is nothing to ask: discovery then
+# simply finds nothing and the guard keeps its plain configured-domain behavior.
+_gp_cname_answers() { # _gp_cname_answers <name...>
+  local ns out
+  [ $# -gt 0 ] || return 0
+  command -v dig >/dev/null 2>&1 || return 0
+  for ns in "${GP_DNS_SERVERS[@]}"; do
+    out=$(dig +noall +answer +time=2 +tries=1 "@$ns" "$@" 2>/dev/null || true)
+    [ -n "$out" ] && { printf '%s\n' "$out" | _gp_answer_names; return 0; }
+  done
+  return 0
+}
+
+# The same parse via the default resolver (no @server): the names the system resolver
+# path can already resolve on its own. CNAME discovery pins only the targets this
+# misses — targets public DNS knows (an amazonaws.com ELB behind store-ops, say) are
+# chased by mDNSResponder without any help
+_system_dns_answers() { # _system_dns_answers <name...>
+  local out
+  [ $# -gt 0 ] || return 0
+  command -v dig >/dev/null 2>&1 || return 0
+  out=$(dig +noall +answer +time=2 +tries=1 "$@" 2>/dev/null || true)
+  [ -n "$out" ] && printf '%s\n' "$out" | _gp_answer_names
+  return 0
+}
+
+# True when name is the entry itself or a subdomain of it — the resolver-selection
+# rule for which /etc/resolver file owns a name. Case-folded the same way
+# _netbird_domain_in_scope folds (a tr only when there are capitals)
+_resolver_domain_covered() { # _resolver_domain_covered <name> <entry>
+  local name entry
+  case "$1" in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) name=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]') ;;
+    *) name="$1" ;;
+  esac
+  case "$2" in
+    *[ABCDEFGHIJKLMNOPQRSTUVWXYZ]*) entry=$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]') ;;
+    *) entry="$2" ;;
+  esac
+  case "$name" in
+    "$entry"|*."$entry") return 0 ;;
+  esac
+  return 1
+}
+
 # Resolve a protected-route entry's key into a list of IPs: domain → dig (A records
 # only), IP → returned as-is
 # With $2 — the _resolve_names output for a whole round — the domain is looked up
@@ -771,11 +844,14 @@ clean_resolver_files() {
 # but only while GP is really connected. With GP down there is nothing to steer at GP's
 # DNS, and files left in place would keep overriding the system resolver (and NetBird's
 # DNS) for domains this script has no business answering for any more.
+# The managed set also grows by itself: a configured domain whose record is a CNAME to
+# another GP-internal name gets that target pinned too (see the discovery phase below).
 # Returns 0 = something was created/updated/removed (the caller should flush the DNS cache)
 # Returns 2 = the files were removed because GP is not connected (flush as well)
 # Returns 1 = nothing changed (GP not connected and nothing to remove / content unchanged)
 update_resolver_files() {
-  local gp_if nb_if domain ns file tmp want want_list=" " recorded changed=0
+  local gp_if nb_if domain ns entry file tmp want want_list=" " recorded changed=0
+  local asked=" " kept=" " answers answered_sp cands=" " resolvable resolvable_sp covered
   gp_if=$(detect_gp_if || true)
   if [ -z "$gp_if" ] || ! ifconfig "$gp_if" >/dev/null 2>&1; then
     _resolver_ours_present && { clean_resolver_files; return 2; }
@@ -788,6 +864,7 @@ update_resolver_files() {
   if [ -n "$nb_if" ]; then
     _netbird_refresh_scope_cache || true
   fi
+  # Phase 1: the configured domains — the file names this guard is told to manage
   for domain in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     # the domain is the file name: nothing path-like belongs in it
     case "$domain" in ""|*/*|.*)
@@ -798,11 +875,66 @@ update_resolver_files() {
       continue
     fi
     want_list="$want_list$domain "
-    want="$RESOLVER_MARKER"
-    for ns in "${GP_DNS_SERVERS[@]}"; do
-      want="$want
-nameserver $ns"
+  done
+  # Phase 2: CNAME-target discovery. macOS chases a CNAME across resolver scopes:
+  # after our scoped resolver answers with a CNAME, mDNSResponder re-resolves the
+  # target with the resolver owning the target's domain. A domain whose record is a
+  # CNAME to another GP-internal name (one no public resolver knows) therefore breaks
+  # unless the target gets a resolver file of its own — so every round asks GP's DNS
+  # for the whole chain and pins the targets the default resolver cannot reach. A
+  # target pinned by an earlier round stays pinned while GP's DNS keeps answering for
+  # it, and is pruned by the sweep below as soon as it does not.
+  # shellcheck disable=SC2013  # the list is one domain per word on purpose
+  for recorded in $(cat "$RESOLVER_LIST_FILE" 2>/dev/null); do
+    case "$recorded" in ""|*/*) continue ;; esac
+    case "$want_list" in *" $recorded "*) continue ;; esac    # a configured domain
+    asked="$asked$recorded "
+    kept="$kept$recorded "
+  done
+  # shellcheck disable=SC2086  # both lists are one domain per word on purpose
+  answers=$(_gp_cname_answers $want_list $asked)
+  answered_sp=" ${answers//$'\n'/ } "
+  # shellcheck disable=SC2086  # the kept list is one domain per word on purpose
+  for recorded in $kept; do
+    if [ -n "$nb_if" ] && _netbird_domain_in_scope "$recorded"; then
+      continue                                   # netbird took the domain over meanwhile
+    fi
+    case "$answered_sp" in *" $recorded "*) want_list="$want_list$recorded " ;; esac
+  done
+  # fresh candidates: answer names no managed entry already covers
+  # shellcheck disable=SC2086  # the answers are one name per line
+  for cand in $answers; do
+    case "$want_list" in *" $cand "*) continue ;; esac        # asked or just re-pinned
+    covered=0
+    # shellcheck disable=SC2086  # one domain per word on purpose
+    for entry in $want_list; do
+      if _resolver_domain_covered "$cand" "$entry"; then covered=1; break; fi
     done
+    [ "$covered" = 1 ] && continue
+    if [ -n "$nb_if" ] && _netbird_domain_in_scope "$cand"; then
+      continue                                                # netbird's business
+    fi
+    cands="$cands$cand "
+  done
+  if [ -n "$cands" ]; then
+    # pin only what the default resolver cannot get on its own
+    # shellcheck disable=SC2086  # one name per word on purpose
+    resolvable=$(_system_dns_answers $cands)
+    resolvable_sp=" ${resolvable//$'\n'/ } "
+    # shellcheck disable=SC2086  # the candidates are one name per word on purpose
+    for cand in $cands; do
+      case "$resolvable_sp" in *" $cand "*) continue ;; esac
+      want_list="$want_list$cand "
+    done
+  fi
+  # Phase 3: write one resolver file per managed domain; content-identical files stay
+  want="$RESOLVER_MARKER"
+  for ns in "${GP_DNS_SERVERS[@]}"; do
+    want="$want
+nameserver $ns"
+  done
+  # shellcheck disable=SC2086  # the list is one domain per word on purpose
+  for domain in $want_list; do
     file="$RESOLVER_DIR/$domain"
     # unchanged: nothing to write
     [ -f "$file" ] && [ "$(cat "$file" 2>/dev/null)" = "$want" ] && continue
@@ -1207,12 +1339,25 @@ show_coexisting_status() {
   done
   echo ""
   echo "Guarded GP internal domains:"
-  local d
+  local d f dd known
   for d in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
     if [ -n "$nb_if_now" ] && _netbird_domain_in_scope "$d"; then
       echo "  - $d ← taken over by netbird"
     else
       echo "  - $d"
     fi
+  done
+  # CNAME targets the DNS guard pinned by itself during its rounds — not listed in
+  # the config, so only files actually present (and ours by the marker) are shown
+  for f in "$RESOLVER_DIR"/*; do
+    [ -f "$f" ] || continue
+    _resolver_file_is_ours "$f" || continue
+    d=$(basename "$f")
+    known=""
+    for dd in ${GP_INTERNAL_DOMAINS[@]+"${GP_INTERNAL_DOMAINS[@]}"}; do
+      [ "$d" = "$dd" ] && { known=1; break; }
+    done
+    [ "$known" = 1 ] && continue
+    echo "  - $d (auto-discovered CNAME target)"
   done
 }
