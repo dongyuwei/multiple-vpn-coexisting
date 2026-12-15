@@ -12,12 +12,14 @@
 #   channel_status_extra    the channel's own status lines
 #   channel_watch           block until the channel's main process ends
 #
-# Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy-for-aws-vpn]
+# Usage: sudo bash ./multiple-vpn-coexisting.sh [--channel brook|tailscale] [--proxy-for-aws-vpn]
 #   After startup, press Ctrl+C to exit; routes are cleaned up automatically
 #
 #   --channel brook|tailscale  which outer channel carries the AWS VPN endpoint:
 #                              brook     sing-box TUN (utun101) + local brook socks5 -> VPS
 #                              tailscale subnet routes via the SG node (no extra client deps)
+#                              required only with --proxy-for-aws-vpn; without it the
+#                              built-in channel-less "coexistence" mode runs
 #   --proxy-for-aws-vpn        enable proxy mode (home networks); default false: VPN
 #                              coexistence management only (protected-route repair +
 #                              GP DNS guard)
@@ -57,11 +59,13 @@ done
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash ./multiple-vpn-coexisting.sh --channel brook|tailscale [--proxy-for-aws-vpn]
+Usage: sudo bash ./multiple-vpn-coexisting.sh [--channel brook|tailscale] [--proxy-for-aws-vpn]
 
   --channel brook|tailscale  which outer channel carries the AWS VPN endpoint
                              brook      sing-box TUN + local brook socks5 -> your VPS
                              tailscale  subnet routes via the SG node (no extra client deps)
+                             required only with --proxy-for-aws-vpn; without it the
+                             built-in channel-less "coexistence" mode runs
   --proxy-for-aws-vpn        enable proxy mode (home networks); default false: VPN
                              coexistence management only
   --status                    show whether a run is live, and its VPN status (no root needed)
@@ -128,7 +132,7 @@ if [ "$ACTION" = stop ]; then
       err "The run (PID $RUN_PID) did not exit within 15 s; check its logs in $STATE_DIR"
       exit 1
     fi
-    ok "Stopped; routes + resolver files cleaned up"
+    ok "Stopped; routes cleaned up (the GP resolver files follow the GP tunnel's lifetime)"
   else
     warn "Not running (no live lock in $LOCK_DIR)"
   fi
@@ -137,19 +141,38 @@ fi
 
 # ===== Validate the channel, then source its module =====
 # (after --status/--stop: those two act on the shared run and need no channel)
+# VPN coexistence management alone is channel-agnostic: without proxy mode there is
+# no outer channel to pick, so --channel may be omitted and the built-in
+# "coexistence" channel runs in its own state namespace. It stays accepted with a
+# channel too (same behavior as before, for anyone's scripts and muscle memory).
+if [ -z "$CHANNEL" ] && ! $PROXY_FOR_AWS_VPN; then
+  CHANNEL="coexistence"
+fi
 case "$CHANNEL" in
-  brook|tailscale) ;;
+  brook|tailscale)
+    # shellcheck disable=SC1090  # the channel name is validated just above
+    source "./channels/$CHANNEL.sh"
+    ;;
+  coexistence)
+    # The entry calls these channel hooks unconditionally, so the channel-less mode
+    # provides its own: the idle wait supervises the guards, and everything the
+    # outer channels exist to do is a no-op here
+    channel_check_deps()    { return 0; }
+    channel_step0_extra()   { return 0; }
+    channel_cleanup_extra() { return 0; }
+    channel_start_proxy()   { return 0; }
+    channel_status_extra()  { return 0; }
+    channel_watch() { idle_with_supervision ""; }   # "" = no owned process: supervise forever
+    ;;
   *)
     if [ -n "$CHANNEL" ]; then
       err "Unknown channel: $CHANNEL"
     else
-      err "No channel given"
+      err "Proxy mode needs an outer channel: pass --channel brook or --channel tailscale"
     fi
     usage
     exit 1 ;;
 esac
-# shellcheck disable=SC1090  # the channel name is validated just above
-source "./channels/$CHANNEL.sh"
 
 # ===== Initialization =====
 init_coexisting
@@ -234,9 +257,9 @@ if $PROXY_FOR_AWS_VPN; then
 else
   banner "VPN coexistence management is ready!"
   echo ""
-  echo -e "  Channel:    ${YELLOW}$CHANNEL${NC}"
-  echo -e "  Proxy mode: ${YELLOW}off${NC} (office network; no need to proxy the AWS VPN)"
-  echo -e "  To enable the proxy: sudo bash $0 --channel $CHANNEL --proxy-for-aws-vpn"
+  echo -e "  Outer channel: ${YELLOW}none (coexistence only)${NC}"
+  echo -e "  Proxy mode:    ${YELLOW}off${NC} (office network; no need to proxy the AWS VPN)"
+  echo -e "  To enable it:  sudo bash $0 --channel brook --proxy-for-aws-vpn   # or --channel tailscale"
 fi
 
 echo ""

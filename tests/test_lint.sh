@@ -96,6 +96,12 @@ echo ""
 echo "== The single entry, and what must stay gone =="
 present "the shared check exists"                          'refuse_if_sibling_running\(\) \{' "$SH"
 present "the entry refuses live legacy-checkout runs"  'refuse_if_sibling_running' "$ENTRY"
+present "channel-less non-proxy mode exists (coexistence runs without --channel)" \
+  'CHANNEL="coexistence"' "$ENTRY"
+present "proxy mode without a channel errors out with guidance" \
+  'Proxy mode needs an outer channel' "$ENTRY"
+present "the built-in channel-less mode supervises the guards" \
+  'channel_watch\(\) \{ idle_with_supervision' "$ENTRY"
 absent "no hosts-writing DNS guard remains (resolver is the only mode)" \
   'update_hosts|GP_DNS_GUARD_MODE|HOSTS_MARKER|clean_hosts' "$SH"
 body_has "cleanup judges a delete by route's output, not its exit code" \

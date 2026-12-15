@@ -65,7 +65,7 @@ the full walkthrough.
 cp config.sh.example config.sh                          # your networks — edit this one
 
 # 2. Office network — VPN coexistence management only
-sudo bash ./multiple-vpn-coexisting.sh --channel brook   # no flag: needs neither sing-box nor brook
+sudo bash ./multiple-vpn-coexisting.sh                     # coexistence only: no --channel, no sing-box, no brook
 
 # 3. Home network / from China — proxy the endpoint + coexistence management
 sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn       # needs ./sing-box + brook on 1080
@@ -148,7 +148,7 @@ OpenVPN 外层包）送进一条外层通道；隧道之外的一切照常直连
 cp config.sh.example config.sh                          # 你的网络信息——编辑这个
 
 # 2. 公司网络 —— 只做 VPN 共存管理
-sudo bash ./multiple-vpn-coexisting.sh --channel brook   # 不带 flag：既不需要 sing-box 也不需要 brook
+sudo bash ./multiple-vpn-coexisting.sh                     # 只做共存管理：不需要 --channel，也不需要 sing-box/brook
 
 # 3. 家庭网络 / 中国大陆 —— 代理 endpoint + 共存管理
 sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn       # 需要 ./sing-box + brook(1080)

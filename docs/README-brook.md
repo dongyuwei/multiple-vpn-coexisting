@@ -141,7 +141,7 @@ is actually responsible for, see FAQ Q3.)
 
 ```bash
 # Office network (no need to proxy the AWS VPN; VPN coexistence management only)
-sudo bash ./multiple-vpn-coexisting.sh --channel brook
+sudo bash ./multiple-vpn-coexisting.sh                     # --channel is only needed with --proxy-for-aws-vpn
 
 # Home network (needs to proxy the AWS VPN endpoint)
 sudo bash ./multiple-vpn-coexisting.sh --channel brook --proxy-for-aws-vpn
