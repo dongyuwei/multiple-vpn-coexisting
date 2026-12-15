@@ -253,7 +253,7 @@ DG_PID=$(cat "$DNS_GUARD_PID_FILE" 2>/dev/null || echo ?)
 echo ""
 echo "Route guard PID: $RG_PID (log: $STATE_DIR/route_guard.log)"
 echo "DNS guard PID: $DG_PID (log: $STATE_DIR/dns_guard.log)"
-echo "Press Ctrl+C to exit; routes + GP resolver files are cleaned up automatically."
+echo "Press Ctrl+C to exit; routes are cleaned up, and the GP resolver files are kept while GP stays connected."
 echo ""
 
 # Keep running; MAIN_PID (set before the guards forked) lets every guard know

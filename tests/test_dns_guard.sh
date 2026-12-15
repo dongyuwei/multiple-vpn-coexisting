@@ -479,6 +479,27 @@ t 0 "GP disconnects: the discovered files go with the configured ones, rc=2" \
   holds '[ "$(resolver_round "" en0)" = rc=2 ] && [ -z "$(managed_files)" ] && [ ! -e "$RESOLVER_LIST_FILE" ]'
 
 echo ""
+echo "== exit cleanup keeps the resolver files while GP is connected =="
+# A GP tunnel outlives the script, and while it lives its internal domains resolve
+# ONLY through the managed files — removing them on exit re-breaks what the DNS
+# guard exists to fix (observed: --stop with GP connected left a GP intranet site
+# unresolvable). The next start's step 0 cleans and rebuilds them either way.
+cleanup_keeps_files_while_gp_connected() (
+  IFACES="utun3 10.212.7.9"; ROUTE_IF=utun3; set_vpn_clients
+  printf '%s\n' "$RESOLVER_MARKER" > "$RESOLVER_DIR/portal.example.corp"
+  coexisting_cleanup >/dev/null 2>&1
+  [ -f "$RESOLVER_DIR/portal.example.corp" ]
+)
+t 0 "cleanup with GP still connected: the managed files are kept" cleanup_keeps_files_while_gp_connected
+
+cleanup_removes_when_gp_down() (
+  IFACES=""; ROUTE_IF=en0; set_vpn_clients
+  coexisting_cleanup >/dev/null 2>&1
+  [ ! -f "$RESOLVER_DIR/portal.example.corp" ] && [ ! -e "$RESOLVER_LIST_FILE" ]
+)
+t 0 "cleanup with GP down: the kept files are removed after all" cleanup_removes_when_gp_down
+
+echo ""
 echo "== the whole path survives set -euo pipefail (like the guard subshells) =="
 survives_set_e() (
   set -euo pipefail

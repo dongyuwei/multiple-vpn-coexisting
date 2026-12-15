@@ -414,7 +414,11 @@ queried; the daemon just re-checks the interface.
 - When GP disconnects, the files are removed again: stale files would keep steering
   their domains' queries at GP's DNS (overriding the system resolver and NetBird's DNS)
   for domains this script no longer answers for. They come back once GP reconnects
-- On exit, the managed files are removed automatically
+- On exit, the managed files are removed — **unless GP is still connected**: a GP
+  tunnel outlives the script, and while it lives its internal domains are resolvable
+  only through these files, so they are kept (the next start's step 0 cleans and
+  rebuilds them; stale files after a later GP drop merely mean slow timeouts for
+  those domains)
 - If a domain falls within netbird's route scope (NetBird connected), netbird DNS
   resolves it dynamically and the resolver file is **not** dropped
 - The guards themselves are supervised: the main loop checks every daemon's pid every
@@ -422,6 +426,25 @@ queried; the daemon just re-checks the interface.
   lost daemon cannot stay lost for the whole run. Stray SIGALRMs — the signal bash
   3.2's `read -t` timeout is built on, which once killed all three daemons within a
   minute of startup — are ignored inside the guards
+
+### Why reconnecting the GP VPN does not help
+
+When a GP intranet site stops resolving after the script exits, the reflex is to
+reconnect the GP VPN — which rebuilds the tunnel (routes come back, IP dials work)
+but changes nothing about DNS:
+
+- the GP macOS client never registers its DNS with the system: while the tunnel is
+  up, GP's DNS servers appear **nowhere** in `scutil --dns` — no match domains, no
+  takeover of the default resolver
+- every FQDN that matches no supplemental resolver goes to the DEFAULT resolver —
+  the LAN's DNS plus a public fallback, which knows nothing about GP-internal names:
+  NXDOMAIN again, freshly negative-cached (the reconnect does flush the DNS cache,
+  but the source of the answer is unchanged)
+
+The domain → GP-DNS mapping exists only in the `/etc/resolver` files the script
+creates, so its lifecycle is tied to the script, not to the VPN: **restart the
+script** (the guard recreates the files at once) — reconnecting the VPN cannot
+restore it.
 
 ## When the guard wakes every second: RTM_MISS storms and /etc/hosts pins
 

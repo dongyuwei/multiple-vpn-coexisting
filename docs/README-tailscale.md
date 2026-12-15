@@ -234,8 +234,9 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 7. **Start the DNS guard daemon** (while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets get pinned automatically)
 
 `Ctrl+C` exit cleans up automatically: withdraws the server /32s (1 ssh; tailscaled
-removes the local routes automatically) + removes protected routes + removes the GP
-resolver files.
+removes the local routes automatically) + removes protected routes + the GP resolver
+files (kept while GP stays connected, since its internal domains resolve only
+through them; the next start cleans and rebuilds them).
 
 After startup, open the **AWS VPN Client** and connect.
 

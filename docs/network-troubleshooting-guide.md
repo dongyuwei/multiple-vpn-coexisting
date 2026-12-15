@@ -71,7 +71,11 @@ dig +short domain
   Tailscale's MagicDNS (`100.100.100.100`) hijacked the system DNS, and it can't resolve
   RDS domains
 - **GP intranet site won't open** → `dig` can't resolve → turns out the domain is a GP
-  private domain that only GP's internal DNS (`GP_DNS_SERVERS`, see config.sh) can resolve
+  private domain that only GP's internal DNS (`GP_DNS_SERVERS`, see config.sh) can resolve;
+  note that **reconnecting the GP VPN does NOT help** — the GP macOS client never
+  registers its DNS with the system (it appears nowhere in `scutil --dns`, even while the
+  tunnel is up), so the only domain → GP-DNS mapping lives in the script's `/etc/resolver`
+  files: restart the script instead
 - **RDS private IPs are publicly queryable** → AWS RDS domains are publicly registered;
   DNS returns a private IP (`10.x.x.x`). This is intentional AWS design: the IP resolves
   without VPN DNS, but only a network (VPN/VPC) that can route to that private IP can

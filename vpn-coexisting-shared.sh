@@ -1346,8 +1346,17 @@ coexisting_cleanup() {
     fi
     rm -f "$DNS_GUARD_PID_FILE"
   fi
-  # Remove the managed resolver files
-  clean_resolver_files
+  # The managed resolver files are only safe to remove when GP is actually down.
+  # A GP tunnel outlives this script, and while it lives its internal domains are
+  # resolvable ONLY through these files — removing them while GP is still
+  # connected re-breaks exactly what the DNS guard exists to fix. Keep them and
+  # let the next start's step 0 clean and rebuild them; stale files after a later
+  # GP drop merely mean slow timeouts for those domains.
+  if _resolver_ours_present && [ -n "$(detect_gp_if || true)" ]; then
+    ok "GP is still connected: the GP resolver files are kept so its internal domains keep resolving"
+  else
+    clean_resolver_files
+  fi
   # Delete protected routes
   delete_protected_routes
   # Release the run lock
