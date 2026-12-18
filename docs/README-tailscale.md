@@ -229,8 +229,8 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 4. **UDP OpenVPN handshake probe** (confirms endpoint UDP 443 is alive)
 
 **VPN coexistence management (steps 5–7, always running)**:
-5. **Start the route guard daemon** (repairs DB route conflicts every 5 seconds)
-6. **Repair the DB routes once immediately**
+5. **Start the route guard daemon** (repairs protected-route conflicts every 5 seconds)
+6. **Repair the protected routes once immediately**
 7. **Start the DNS guard daemon** (while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops; internal-only CNAME targets get pinned automatically)
 
 `Ctrl+C` exit cleans up automatically: withdraws the server /32s (1 ssh; tailscaled

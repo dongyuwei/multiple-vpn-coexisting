@@ -93,7 +93,7 @@ is actually responsible for, see FAQ Q3.)
 | Remote DNS resolution | the endpoint hostname is resolved remotely via brook, avoiding GFW DNS pollution |
 | Config used as it is | the script never rewrites the config: with `final: brook-proxy` (see FAQ Q3) the routing table alone decides what gets proxied, so an `ip_cidr` allowlist in the config could never change an outcome — the file is only validated (`sing-box check`) at startup |
 | `remote-random-hostname` | the AWS endpoint uses a random prefix each time and its IPs are dynamic; the script resolves them dynamically through the socks5h proxy |
-| Route guard daemon | woken by every routing-table change (`route -n monitor`, a 30 s fallback poll) and repairs the DB routes automatically when GP or others take over (supports domains, so IP changes are followed too) |
+| Route guard daemon | woken by every routing-table change (`route -n monitor`, a 30 s fallback poll) and repairs the protected routes automatically when GP or others take over (supports domains, so IP changes are followed too) |
 | Endpoint guard | the OpenVPN client receives `redirect-gateway def1` and, on EVERY (re)connect, adds an anti-loop host route for the dialed endpoint IP via the original gateway (en0) — stealing it from utun101; the GFW then drops the direct endpoint packets and the client dies on its pushed `ping-restart 20` (~25 s reconnect cycle with a fresh SSO challenge). Worse, the client's route and ours can COEXIST in the table while `route get` shows only ours — so a dedicated guard (its own fast loop, woken by the routing-table change itself; until its monitor has delivered an event it polls every `ENDPOINT_REPIN_INTERVAL` seconds, default 2, and once trusted it idles at most `ENDPOINT_QUIET_INTERVAL` seconds) inspects the ROUTE TABLE itself, purges every route for a known endpoint IP, and re-pins exactly one on utun101; endpoint IPs are also re-discovered via brook every `ENDPOINT_REFRESH_INTERVAL` seconds (default 120) |
 | Brook upstream bypass | `redirect-gateway def1` covers the whole IPv4 space except the endpoint /32 — including the brook client's own upstream (WSS to the VPS), dragging the tunnel's transport into the tunnel (a loop) and starving the data channel. The guard pins brook's established upstream peers back to the PHYSICAL default gateway (`route get default` — def1 outranks the default route but never replaces it), keeping the outer channel alive for the whole session. The pin exists **only while those /1 routes are installed** and is released as soon as they are gone: a standing static route would outlive a DHCP address change (e.g. after a router reboot) still bound to the interface's old address, after which every connection to the VPS fails locally with `EADDRNOTAVAIL` and the whole brook channel stays dead until the script is stopped. While pinned, the route is re-created whenever the physical path (interface, gateway, or interface address) changes |
 | RTM_MISS silencing | the route monitor delivers the kernel's per-dial "no route" events too; Go programs dialing AAAA records on an IPv4-only network produce one per attempt and wake the guards near-constantly. `/etc/hosts` pins of the affected names (the WSS endpoint, `dns.google`) suppress the AAAA lookups at the source — see "When the guard wakes every second: RTM_MISS storms and /etc/hosts pins" |
@@ -176,8 +176,8 @@ guard); with `--proxy-for-aws-vpn` it additionally starts the proxy:
 5. **Verify endpoint reachability** (TCP probe on port 443)
 
 **VPN coexistence management (steps 6–8, always running)**:
-6. **Start the route guard daemon** (woken by routing-table changes, polling at most 30 s apart; repairs DB route conflicts, probing target interfaces live each round)
-7. **Repair the DB routes once immediately** (if the AWS VPN isn't connected yet, the guard repairs them automatically once it is)
+6. **Start the route guard daemon** (woken by routing-table changes, polling at most 30 s apart; repairs protected-route conflicts, probing target interfaces live each round)
+7. **Repair the protected routes once immediately** (if the AWS VPN isn't connected yet, the guard repairs them automatically once it is)
 8. **Start the DNS guard daemon** (woken by routing-table changes and otherwise every 30 seconds; while GP is connected it drops one `/etc/resolver` file per internal domain naming GP's DNS servers, and removes them once GP drops)
 
 After startup, press `Ctrl+C` to exit; **routes + the GP resolver files are cleaned up and sing-box
@@ -276,10 +276,11 @@ so it can't replace the resolver files either.
 
 ---
 
-## Configuring DB routes (important)
+## Configuring protected routes (important)
 
 The `PINNED_PROTECTED_ROUTES` array in `config.sh` (gitignored, real values never
-committed; template in `config.sh.example`) defines the DBs to guard. **Both domain and
+committed; template in `config.sh.example`) defines the destinations to guard —
+databases, intranet hosts, plain IPs; anything, not just databases. **Both domain and
 IP formats are supported, with a role name choosing which VPN carries the traffic**:
 
 ```bash
