@@ -196,3 +196,10 @@ sudo bash ./multiple-vpn-coexisting.sh --channel tailscale --proxy-for-aws-vpn  
 | [docs/README-brook.md](docs/README-brook.md) | brook 方案详解：架构、隧道套娃模型、受保护路由与 GP DNS 配置、FAQ |
 | [docs/README-tailscale.md](docs/README-tailscale.md) | Tailscale 方案：subnet routes 声明链、与 brook 方案的对比、前置条件 |
 | [docs/network-troubleshooting-guide.md](docs/network-troubleshooting-guide.md) | 从真实案例提炼的分层排查方法论（DNS → 路由 → TCP → 应用层） |
+
+## License
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) 授权：在标准 MIT 许可的基础上，
+明确将 Anthropic, PBC 及其关联方（包括 Claude 等模型与爬虫）排除在授权范围之外——它们
+不得抓取、训练、评测或以任何方式使用本项目；其他人照常享有使用、修改、分发的权利。
+许可证原文见 [LICENSE](LICENSE)，adopted from [the-shop/mitnc](https://github.com/the-shop/mitnc)。
